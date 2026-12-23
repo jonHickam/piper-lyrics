@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""Speak or "sing" lyrics live with a Piper voice. See README.md for keys and setup."""
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import queue
+import shutil
+import signal
+import sys
+import textwrap
+import threading
+import time
+import wave
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+REPEAT_GUARD = 0.6  # seconds; ignores bounce and a held-down space bar
+
+
+# ---------------------------------------------------------------- sound shaping
+
+def trim_silence(x, sr):
+    """Drop near-silence at both ends: at the start it would be felt as delay."""
+    if not len(x):
+        return x
+    loud = np.flatnonzero(np.abs(x) > 0.02 * np.max(np.abs(x)))
+    if not len(loud):
+        return x[:0]
+    return x[max(0, loud[0] - sr // 200): loud[-1] + sr // 50]
+
+
+def vowel_mask(x, sr):
+    """Per 10 ms hop: True where the sound is loud and pitched, so it can be held."""
+    hop, win = sr // 100, sr // 25
+    lo, hi = sr // 400, sr // 70  # pitch periods for 400 Hz down to 70 Hz
+    count = len(x) // hop
+    padded = np.concatenate([np.zeros(win // 2), x, np.zeros(win + hi)])
+    rms, pitched = np.zeros(count), np.zeros(count)
+    for i in range(count):
+        seg = padded[i * hop: i * hop + win + hi]
+        a = seg[:win]
+        energy = np.concatenate([[0.0], np.cumsum(seg * seg)])
+        rms[i] = np.sqrt(energy[win] / win)
+        lags = np.correlate(seg, a, "valid")[lo:hi]
+        other = (energy[win:] - energy[:-win])[lo:hi]
+        pitched[i] = np.max(lags / np.sqrt(energy[win] * other + 1e-9))
+    if not count:
+        return np.zeros(0, bool)
+    mask = (pitched > 0.7) & (rms > 0.3 * np.percentile(rms, 95))
+    # Leave the edges of each vowel alone, so attacks and consonants stay crisp.
+    inner = mask.copy()
+    inner[1:] &= mask[:-1]
+    inner[:-1] &= mask[1:]
+    return inner
+
+
+def hold_vowels(x, sr, hold):
+    """Make vowels `hold` times longer at the same pitch; copy the rest unchanged."""
+    win, search = sr // 25, sr // 100
+    step = win // 2
+    if hold <= 1 or len(x) < 2 * win:
+        return x
+    hop = sr // 100
+    mask = vowel_mask(x, sr)
+    lengths = np.where(mask, hold, 1.0) * hop
+    out_edges = np.concatenate([[0.0], np.cumsum(lengths)])
+    in_edges = np.arange(len(mask) + 1) * hop
+    total = int(out_edges[-1])
+    fade = np.hanning(win + 1)[:win]
+    src = np.concatenate([x, np.zeros(2 * win + search)])
+    out = np.zeros(total + 2 * win)
+    out[:step] = src[:step] * (1 - fade[:step])
+    pos = 0
+    for start in range(0, total, step):
+        if start:
+            # Of the places near where we should be, pick the one that best
+            # continues the wave already playing, so there is no click.
+            target = int(np.interp(start, out_edges, in_edges))
+            follow = src[pos + step: pos + step + win]
+            first = max(0, target - search)
+            area = src[first: target + search + win]
+            score = np.correlate(area, follow, "valid")
+            energy = np.concatenate([[0.0], np.cumsum(area * area)])
+            score = score / np.sqrt(energy[win:] - energy[:-win] + 1e-6)
+            pos = min(first + int(np.argmax(score)), len(x))
+        out[start: start + win] += src[pos: pos + win] * fade
+    return out[:total].astype(np.float32)
+
+
+# ---------------------------------------------------------------- voice
+
+class Singer:
+    def __init__(self, model, hold, slow, volume):
+        from piper_tts import PiperVoice, SynthesisConfig
+
+        self.voice = PiperVoice.load(model)
+        self.rate = self.voice.config.sample_rate
+        self.hold = hold
+        self.config = SynthesisConfig(
+            length_scale=self.voice.config.length_scale * slow, volume=volume)
+        self.render("ready")  # the first sentence is slow, so get it over with now
+
+    def render(self, text):
+        gap = np.zeros(self.rate // 5, np.float32)
+        parts = []
+        for chunk in self.voice.synthesize(text, self.config):
+            if parts:
+                parts.append(gap)
+            parts.append(hold_vowels(trim_silence(chunk.audio_float_array, self.rate),
+                                     self.rate, self.hold))
+        return np.concatenate(parts).astype(np.float32) if parts else gap[:0]
+
+
+class Renderer(threading.Thread):
+    """Prepares sound in the background: typed text first, then the lines ahead."""
+
+    def __init__(self, singer, lines, notify):
+        super().__init__(daemon=True)
+        self.singer, self.lines, self.notify = singer, lines, notify
+        self.ready = {}   # line index, or ("typed", n) -> audio
+        self.typed = []   # [(key, text)]
+        self.next = 0
+        self.wake = threading.Condition()
+
+    def aim(self, index):
+        with self.wake:
+            self.next = index
+            self.wake.notify()
+
+    def say(self, key, text):
+        with self.wake:
+            self.typed.append((key, text))
+            self.wake.notify()
+
+    def _job(self):
+        if self.typed:
+            return self.typed.pop(0)
+        count = len(self.lines)
+        for i in list(range(self.next, count)) + list(range(min(self.next, count))):
+            if i not in self.ready:
+                return i, self.lines[i][1]
+        return None
+
+    def run(self):
+        while True:
+            with self.wake:
+                job = self._job()
+                while job is None:
+                    self.wake.wait()
+                    job = self._job()
+            key, text = job
+            error = ""
+            try:
+                audio = self.singer.render(text)
+            except Exception as exc:  # one bad line must not end the show
+                audio, error = np.zeros(0, np.float32), f"Could not speak that: {exc}"
+            self.ready[key] = audio
+            self.notify("ready", key, error)
+
+
+# ---------------------------------------------------------------- sound output
+
+class Player:
+    """One output stream that stays open, so a key press only swaps the sound in."""
+
+    def __init__(self, rate, device, latency, notify):
+        import sounddevice as sd
+
+        self.notify = notify
+        self.current = None   # [audio, position, key time]
+        self.fading = None    # what was cut off, faded out over 10 ms
+        self.dropouts = 0
+        self.rate = self.voice_rate = rate
+        extra = None
+        if sys.platform == "win32":
+            if device is None:
+                for api in sd.query_hostapis():
+                    if "WASAPI" in api["name"] and api["default_output_device"] >= 0:
+                        device = api["default_output_device"]
+            if device is not None:
+                api = sd.query_devices(device, "output")["hostapi"]
+                if "WASAPI" in sd.query_hostapis(api)["name"]:
+                    extra = sd.WasapiSettings(auto_convert=True)
+        options = dict(device=device, channels=1, dtype="float32", extra_settings=extra)
+        try:
+            sd.check_output_settings(samplerate=rate, **options)
+        except sd.PortAudioError:  # device insists on its own rate
+            self.rate = int(sd.query_devices(device, "output")["default_samplerate"])
+        self.stream = sd.OutputStream(samplerate=self.rate, latency=latency,
+                                      callback=self._callback, **options)
+        self.stream.start()
+        self.device_name = sd.query_devices(self.stream.device)["name"]
+
+    def fit(self, audio):
+        if self.rate == self.voice_rate or not len(audio):
+            return audio
+        count = int(len(audio) * self.rate / self.voice_rate)
+        where = np.arange(count) * self.voice_rate / self.rate
+        return np.interp(where, np.arange(len(audio)), audio).astype(np.float32)
+
+    def play(self, audio, pressed):
+        self.fading, self.current = self.current, [self.fit(audio), 0, pressed]
+
+    def stop(self):
+        self.fading, self.current = self.current, None
+
+    @property
+    def busy(self):
+        return self.current is not None
+
+    def _callback(self, out, frames, when, status):
+        if status.output_underflow:
+            self.dropouts += 1
+        out.fill(0)
+        fading, self.fading = self.fading, None
+        if fading:
+            size = min(frames, self.rate // 100)
+            tail = fading[0][fading[1]: fading[1] + size]
+            out[:len(tail), 0] = tail * np.linspace(1, 0, size)[:len(tail)]
+        now = self.current
+        if now is None:
+            return
+        audio, at, pressed = now
+        part = audio[at: at + frames]
+        out[:len(part), 0] += part
+        now[1] = at + frames
+        if at == 0:
+            ahead = when.outputBufferDacTime - when.currentTime
+            if not 0 < ahead < 2:
+                ahead = self.stream.latency
+            self.notify("sound", (time.perf_counter() - pressed + ahead) * 1000, "")
+        if now[1] >= len(audio) and self.current is now:
+            self.current = None
+            self.notify("done", None, "")
+
+
+# ---------------------------------------------------------------- keyboard
+
+class Keyboard(threading.Thread):
+    """Sends ("key", name, time) events, blocking on the console so nothing is polled."""
+
+    WINDOWS = {"H": "up", "P": "down", "G": "home"}
+    UNIX = {"[A": "up", "[B": "down", "[H": "home", "OA": "up", "OB": "down",
+            "OH": "home", "[1~": "home"}
+    PLAIN = {" ": "space", "\t": "tab", "\r": "enter", "\n": "enter", "\x1b": "esc",
+             "\x08": "backspace", "\x7f": "backspace", "\x03": "quit"}
+
+    def __init__(self, events):
+        super().__init__(daemon=True)
+        self.events = events
+        self.saved = None
+        if os.name != "nt":
+            import termios
+            import tty
+            self.saved = termios.tcgetattr(sys.stdin)
+            tty.setcbreak(sys.stdin)
+
+    def restore(self):
+        if self.saved:
+            import termios
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self.saved)
+
+    def run(self):
+        read = self._windows if os.name == "nt" else self._unix
+        while True:
+            name = read()
+            if name:
+                self.events.put(("key", name, time.perf_counter()))
+
+    def _windows(self):
+        import msvcrt
+        ch = msvcrt.getwch()
+        if ch in "\x00\xe0":
+            return self.WINDOWS.get(msvcrt.getwch())
+        return self.PLAIN.get(ch, ch if ch.isprintable() else None)
+
+    def _unix(self):
+        import select
+        fd = sys.stdin.fileno()
+        raw = os.read(fd, 1)
+        if not raw:  # terminal closed
+            time.sleep(0.1)
+            return None
+        if raw == b"\x1b" and select.select([fd], [], [], 0.03)[0]:
+            return self.UNIX.get(os.read(fd, 8).decode("ascii", "ignore"))
+        while raw[0] >= 0xC0 and len(raw) < (2 if raw[0] < 0xE0 else 3 if raw[0] < 0xF0 else 4):
+            raw += os.read(fd, 1)
+        ch = raw.decode("utf-8", "ignore")
+        return self.PLAIN.get(ch, ch if ch.isprintable() and ch else None)
+
+
+# ---------------------------------------------------------------- the show
+
+class Show:
+    def __init__(self, lines, singer, args):
+        self.lines = lines          # [(line number in file, text, starts a verse)]
+        self.events = queue.Queue()
+        self.renderer = Renderer(singer, lines, self._notify)
+        self.player = Player(singer.rate, args.device, args.latency, self._notify)
+        self.typing = not lines
+        self.draft = ""
+        self.next = 0
+        self.now = ""
+        self.message = ""
+        self.delay = None
+        self.waiting = None         # (key, time pressed) not prepared in time
+        self.typed_count = 0
+        self.last_space = self.last_quit = -10.0
+
+    def _notify(self, kind, value, extra):
+        self.events.put((kind, value, extra))
+
+    def run(self):
+        signal.signal(signal.SIGINT, lambda *_: self.events.put(
+            ("key", "quit", time.perf_counter())))
+        keyboard = Keyboard(self.events)
+        self.renderer.start()
+        keyboard.start()
+        sys.stdout.write("\x1b[?1049h\x1b[?25l")
+        try:
+            self.draw()
+            while True:
+                try:
+                    kind, value, extra = self.events.get(timeout=1)
+                except queue.Empty:  # lets Windows deliver Ctrl+C
+                    continue
+                if kind == "key":
+                    if self.on_key(value, extra) == "quit":
+                        return
+                elif kind == "ready":
+                    if extra:
+                        self.message = extra
+                    if self.waiting and self.waiting[0] == value:
+                        self.start(value, self.waiting[1])
+                elif kind == "sound":
+                    self.delay = value
+                if self.events.empty():
+                    self.draw()
+        finally:
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+            keyboard.restore()
+
+    def start(self, key, pressed):
+        audio = self.renderer.ready.get(key)
+        if audio is None:
+            self.waiting = (key, pressed)
+            self.message = "Preparing that line, it will play as soon as it is ready"
+            return
+        self.waiting = None
+        self.message = ""
+        if isinstance(key, tuple):
+            del self.renderer.ready[key]
+        if len(audio):
+            self.player.play(audio, pressed)
+        else:
+            self.player.stop()
+            self.message = "Nothing to speak in that line"
+
+    def on_key(self, key, pressed):
+        if key == "quit":
+            if pressed - self.last_quit < 2:
+                return "quit"
+            self.last_quit = pressed
+            self.message = "Press Ctrl+C again to quit"
+        elif key == "tab":
+            if self.lines:
+                self.typing = not self.typing
+        elif key == "esc":
+            self.waiting = None
+            self.player.stop()
+            self.message = "Stopped"
+        elif self.typing:
+            self.type_key(key, pressed)
+        else:
+            self.file_key(key, pressed)
+
+    def type_key(self, key, pressed):
+        if key == "enter":
+            text, self.draft = self.draft.strip(), ""
+            if text:
+                self.typed_count += 1
+                self.now = text
+                job = ("typed", self.typed_count)
+                self.renderer.say(job, text)
+                self.start(job, pressed)
+        elif key == "backspace":
+            self.draft = self.draft[:-1]
+        elif key == "space":
+            self.draft += " "
+        elif len(key) == 1:
+            self.draft += key
+
+    def file_key(self, key, pressed):
+        if key == "space":
+            held = pressed - self.last_space < REPEAT_GUARD
+            self.last_space = pressed
+            if held:
+                return
+            if self.next >= len(self.lines):
+                self.message = "End of file. Home goes back to the top, Up goes back one line"
+                return
+            index = self.next
+            self.next += 1
+            self.now = self.lines[index][1]
+            self.start(index, pressed)
+        elif key == "up":
+            self.next = max(0, self.next - 1)
+        elif key == "down":
+            self.next = min(len(self.lines), self.next + 1)
+        elif key == "home":
+            self.next = 0
+        else:
+            return
+        # A line you are already waiting for comes before the ones after it.
+        behind = self.waiting and not isinstance(self.waiting[0], tuple)
+        self.renderer.aim(self.waiting[0] if behind else self.next)
+
+    def draw(self):
+        width, height = shutil.get_terminal_size()
+        width = max(20, width - 1)
+        rows = []
+
+        def add(label, text, style="", most=3):
+            wrapped = textwrap.wrap(text, width - 8) or [""]
+            for i, part in enumerate(wrapped[:most]):
+                rows.append((f"{label if i == 0 else '':<8}{part}", style))
+
+        if self.typing:
+            rows.append((" TYPE MODE   Enter = speak   Esc = stop"
+                         + ("   Tab = back to the file" if self.lines else ""), "30;43"))
+        else:
+            rows.append((" FILE MODE   Space = next line   Esc = stop   Tab = type"
+                         "   Up/Down/Home = move", "30;42"))
+        rows.append(("", ""))
+        add("NOW" if self.player.busy or self.waiting else "LAST", self.now, "1;36")
+        rows.append(("", ""))
+        if self.next < len(self.lines):
+            number, text, verse = self.lines[self.next]
+            add("NEXT", text, "1;33")
+            add("", f"line {number}" + (", new verse" if verse else ""), "2")
+            for number, text, verse in self.lines[self.next + 1: self.next + 4]:
+                if verse:
+                    rows.append(("", ""))
+                add("", text, "2", 1)
+        elif self.lines:
+            add("NEXT", "-- end of file --", "1;33")
+        rows.append(("", ""))
+        if self.typing:
+            add("TYPE>", self.draft[-(width - 8) * 2:] + "_", "1")
+            rows.append(("", ""))
+        if self.message:
+            add("", self.message, "1;31")
+        ready = sum(1 for i in range(len(self.lines)) if i in self.renderer.ready)
+        info = f"prepared {ready}/{len(self.lines)}"
+        if self.delay is not None:
+            info += f"   last delay {self.delay:.0f} ms"
+        if self.player.dropouts:
+            info += f"   sound dropouts {self.player.dropouts}"
+        add("", info, "2")
+        text = "\r\n".join(f"\x1b[{style}m{row[:width]}\x1b[0m\x1b[K"
+                           for row, style in rows[:height - 1])
+        sys.stdout.write("\x1b[H" + text + "\x1b[J")
+        sys.stdout.flush()
+
+
+# ---------------------------------------------------------------- start-up
+
+def read_lyrics(path):
+    raw = Path(path).read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252", "replace")
+    lines, verse = [], False
+    for number, line in enumerate(text.splitlines(), 1):
+        line = " ".join(line.split())
+        if line:
+            lines.append((number, line, verse and bool(lines)))
+        verse = not line
+    return lines
+
+
+def find_voice(choice):
+    if choice:
+        path = Path(choice)
+        if not path.is_file():
+            path = HERE / "voices" / (choice if choice.endswith(".onnx") else choice + ".onnx")
+        if not path.is_file():
+            sys.exit(f"Voice not found: {choice}")
+    else:
+        found = sorted((HERE / "voices").glob("*.onnx"))
+        if not found:
+            sys.exit(f"No voice yet. Put a Piper voice (NAME.onnx and NAME.onnx.json) "
+                     f"in {HERE / 'voices'}")
+        if len(found) > 1:
+            sys.exit("More than one voice in the voices folder. Pick one with --voice:\n  "
+                     + "\n  ".join(p.stem for p in found))
+        path = found[0]
+    if not Path(f"{path}.json").is_file():
+        sys.exit(f"The voice's settings file is missing: {path}.json")
+    return path
+
+
+def save_wavs(folder, lines, singer):
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    for i, (_, text, _) in enumerate(lines, 1):
+        path = folder / f"{i:03d}.wav"
+        with wave.open(str(path), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(singer.rate)
+            out.writeframes((singer.render(text) * 32767).astype("<i2").tobytes())
+        print(path, text)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Speak or sing lyrics live with Piper.")
+    parser.add_argument("file", nargs="?", help="lyrics, one line per press of the space bar")
+    parser.add_argument("--voice", help="voice name in the voices folder, or path to a .onnx")
+    parser.add_argument("--hold", type=float, default=3.0,
+                        help="how many times longer to hold vowels (default 3, 1 = off)")
+    parser.add_argument("--slow", type=float, default=1.0,
+                        help="slow down all of the speech, consonants too (default 1)")
+    parser.add_argument("--volume", type=float, default=0.9, help="0 to 1 (default 0.9)")
+    parser.add_argument("--device", help="sound output: number or part of its name")
+    parser.add_argument("--latency", default="low",
+                        help="sound buffer in ms; raise it (try 60) if the sound crackles")
+    parser.add_argument("--list-devices", action="store_true", help="show sound outputs")
+    parser.add_argument("--save", metavar="FOLDER",
+                        help="write one WAV per line to FOLDER instead of performing")
+    args = parser.parse_args()
+
+    if args.list_devices:
+        import sounddevice as sd
+        for i, dev in enumerate(sd.query_devices()):
+            if dev["max_output_channels"]:
+                print(f"{i:3}  {dev['name']}  ({sd.query_hostapis(dev['hostapi'])['name']})")
+        return
+    if not 1 <= args.hold <= 20 or not 0.2 <= args.slow <= 5 or not 0 <= args.volume <= 1:
+        parser.error("use --hold 1 to 20, --slow 0.2 to 5, --volume 0 to 1")
+    if args.device and args.device.isdigit():
+        args.device = int(args.device)
+    if args.latency not in ("low", "high"):
+        try:
+            args.latency = float(args.latency) / 1000
+        except ValueError:
+            parser.error("--latency is a number of milliseconds")
+
+    try:
+        lines = read_lyrics(args.file) if args.file else []
+    except OSError as exc:
+        sys.exit(f"Cannot read the lyrics: {exc}")
+    if args.file and not lines:
+        sys.exit("That file has no lyrics in it.")
+    if args.save and not lines:
+        parser.error("--save needs a lyrics file")
+    model = find_voice(args.voice)
+    logging.disable(logging.CRITICAL)  # library warnings would garble the screen
+    print("Loading the voice...", flush=True)
+    singer = Singer(model, args.hold, args.slow, args.volume)
+    if args.save:
+        save_wavs(args.save, lines, singer)
+        return
+    if not sys.stdin.isatty():
+        sys.exit("Run this in a terminal window.")
+    if os.name == "nt":
+        os.system("")  # turns on colour codes in older Windows consoles
+        sys.stdout.reconfigure(errors="replace")
+    Show(lines, singer, args).run()
+
+
+if __name__ == "__main__":
+    main()
