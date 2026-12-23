@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 jonHickam
 """Speak or "sing" lyrics live with a Piper voice. See README.md for keys and setup."""
 from __future__ import annotations
 

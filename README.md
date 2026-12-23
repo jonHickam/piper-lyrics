@@ -92,3 +92,7 @@ The screen shows the delay of the last press, so you can check it on the laptop.
 ## Voice licences
 
 Check the voice's licence before performing in public. For example, Piper's `lessac` voice comes from recordings licensed for research only. Piper lists voices that allow commercial use in `docs/COMMERCIAL_USE.md` at github.com/OHF-Voice/piper1-gpl.
+
+## Licence
+
+Copyright (C) 2026 jonHickam. This app is free software under the GNU General Public License, version 3 or later; see [LICENSE](LICENSE). It uses Piper, which has the same licence. Voices have their own licences.
