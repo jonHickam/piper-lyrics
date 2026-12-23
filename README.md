@@ -26,6 +26,15 @@ To repeat a line, press Up, then Space.
 - **Holding Space down, or bouncing it,** counts as one press. Presses less than 0.6 seconds apart are ignored.
 - **Space before a line is ready:** it plays as soon as it is. Lines are prepared in the background from start-up. Wait for `prepared 40/40` (or however many lines you have) before the show.
 
+## Screaming
+
+Start a line with `!` to scream it, in the file or in type mode. The `!` is not spoken:
+
+    I was built to sing for you
+    !Turn me up and turn me round
+
+This is an effect on the normal voice (growl, overdrive and hiss), not a recorded scream. More strength sounds rougher but gives the pitch corrector less to follow. If the corrector jumps around, try `--scream 0.3`.
+
 ## Set up the laptop
 
 You need the internet for this part only.
@@ -61,6 +70,8 @@ With no file, it starts in type mode. With several voices in the folder, add `--
 | --- | --- |
 | `--hold 5` | hold vowels 5 times longer. Default 3; 1 is normal speech |
 | `--slow 1.3` | slow everything down, consonants included |
+| `--scream 0.8` | strength of lines that start with `!`, from 0 to 1. Default 0.6 |
+| `--scream-all` | scream every line |
 | `--list-devices` | list the sound outputs |
 | `--device 8` | use that output, by number or part of its name |
 | `--latency 60` | bigger sound buffer, in ms. Try it if the sound crackles or the screen reports dropouts |

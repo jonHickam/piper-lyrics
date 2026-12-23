@@ -91,15 +91,54 @@ def hold_vowels(x, sr, hold):
     return out[:total].astype(np.float32)
 
 
+def band(x, sr, low, high):
+    """Keep roughly low..high Hz, with gentle slopes."""
+    freq = np.fft.rfftfreq(len(x), 1 / sr) + 1e-6
+    shape = 1 / np.sqrt((1 + (low / freq) ** 4) * (1 + (freq / high) ** 4))
+    return np.fft.irfft(np.fft.rfft(x) * shape, len(x))
+
+
+def scream(x, sr, amount):
+    """Roughen a voice: growl, overdrive and rasp. The pitch stays, for the corrector."""
+    if amount <= 0 or len(x) < sr // 20:
+        return x
+    size = len(x)
+    peak = float(np.max(np.abs(x)))
+    loudness = float(np.sqrt(np.mean(x * x)))
+    if peak < 1e-4:
+        return x
+    noise = np.random.default_rng(1).standard_normal((2, size))  # same result every time
+    envelope = np.maximum(band(np.abs(x), sr, 0, 25), 0)
+    # Growl: uneven flutter in loudness, as in a rough throat.
+    flutter = band(noise[0], sr, 25, 80)
+    growl = 1 + 0.8 * amount * np.tanh(flutter / np.std(flutter))
+    # Rasp: hiss that follows the voice, so the gaps stay quiet.
+    rasp = band(noise[1], sr, 1200, 5000)
+    rasp *= 0.7 * amount * envelope / np.std(rasp)
+    voice = band(x, sr, 150, sr) + amount * band(x, sr, 1500, 4500)
+    # Overdrive at 4 times the sample rate, which avoids false extra tones.
+    spectrum = np.fft.rfft(voice * growl + rasp)
+    wide = np.fft.irfft(spectrum, size * 4) * 4
+    drive = (1 + 14 * amount) / peak
+    wide = np.tanh(drive * wide + 0.25 * amount) - np.tanh(0.25 * amount)
+    out = np.fft.irfft(np.fft.rfft(wide)[:size // 2 + 1], size) / 4
+    out = band(out, sr, 120, 6500)
+    # A bit louder than the clean voice (3 dB at most), and never above its peak.
+    gain = min(1.41 * loudness / np.sqrt(np.mean(out * out)), peak / np.max(np.abs(out)))
+    return (out * gain).astype(np.float32)
+
+
 # ---------------------------------------------------------------- voice
 
 class Singer:
-    def __init__(self, model, hold, slow, volume):
+    def __init__(self, model, hold, slow, volume, scream_amount=0.6, scream_all=False):
         from piper_tts import PiperVoice, SynthesisConfig
 
         self.voice = PiperVoice.load(model)
         self.rate = self.voice.config.sample_rate
         self.hold = hold
+        self.scream_amount = scream_amount
+        self.scream_all = scream_all
         self.config = SynthesisConfig(
             length_scale=self.voice.config.length_scale * slow, volume=volume)
         self.render("ready")  # the first sentence is slow, so get it over with now
@@ -107,11 +146,14 @@ class Singer:
     def render(self, text):
         gap = np.zeros(self.rate // 5, np.float32)
         parts = []
+        amount = self.scream_amount if self.scream_all or text.startswith("!") else 0
+        text = text.lstrip("! ")
         for chunk in self.voice.synthesize(text, self.config):
             if parts:
                 parts.append(gap)
-            parts.append(hold_vowels(trim_silence(chunk.audio_float_array, self.rate),
-                                     self.rate, self.hold))
+            sound = trim_silence(chunk.audio_float_array, self.rate)
+            sound = hold_vowels(sound, self.rate, self.hold)
+            parts.append(scream(sound, self.rate, amount))
         return np.concatenate(parts).astype(np.float32) if parts else gap[:0]
 
 
@@ -527,6 +569,9 @@ def main():
                         help="how many times longer to hold vowels (default 3, 1 = off)")
     parser.add_argument("--slow", type=float, default=1.0,
                         help="slow down all of the speech, consonants too (default 1)")
+    parser.add_argument("--scream", type=float, default=0.6, metavar="AMOUNT",
+                        help="strength for lines that start with ! (0 to 1, default 0.6)")
+    parser.add_argument("--scream-all", action="store_true", help="scream every line")
     parser.add_argument("--volume", type=float, default=0.9, help="0 to 1 (default 0.9)")
     parser.add_argument("--device", help="sound output: number or part of its name")
     parser.add_argument("--latency", default="low",
@@ -544,6 +589,8 @@ def main():
         return
     if not 1 <= args.hold <= 20 or not 0.2 <= args.slow <= 5 or not 0 <= args.volume <= 1:
         parser.error("use --hold 1 to 20, --slow 0.2 to 5, --volume 0 to 1")
+    if not 0 <= args.scream <= 1:
+        parser.error("use --scream 0 to 1")
     if args.device and args.device.isdigit():
         args.device = int(args.device)
     if args.latency not in ("low", "high"):
@@ -563,7 +610,7 @@ def main():
     model = find_voice(args.voice)
     logging.disable(logging.CRITICAL)  # library warnings would garble the screen
     print("Loading the voice...", flush=True)
-    singer = Singer(model, args.hold, args.slow, args.volume)
+    singer = Singer(model, args.hold, args.slow, args.volume, args.scream, args.scream_all)
     if args.save:
         save_wavs(args.save, lines, singer)
         return
