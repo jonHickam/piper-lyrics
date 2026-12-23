@@ -2,3 +2,6 @@ venv/
 __pycache__/
 voices/*.onnx
 voices/*.onnx.json
+recording/*.wav
+recording/my_lyrics.txt
+recording/clips/
