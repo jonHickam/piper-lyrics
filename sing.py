@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import logging
 import os
 import queue
+import re
 import shutil
 import signal
 import sys
@@ -15,6 +17,7 @@ import textwrap
 import threading
 import time
 import wave
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -35,13 +38,20 @@ def trim_silence(x, sr):
     return x[max(0, loud[0] - sr // 200): loud[-1] + sr // 50]
 
 
-def vowel_mask(x, sr):
-    """Per 10 ms hop: True where the sound is loud and pitched, so it can be held."""
+def resample(x, old, new):
+    if old == new or not len(x):
+        return x
+    where = np.arange(int(len(x) * new / old)) * old / new
+    return np.interp(where, np.arange(len(x)), x).astype(np.float32)
+
+
+def loudness_and_pitch(x, sr):
+    """Per 10 ms hop: how loud it is, how strongly pitched (0 to 1), and the period."""
     hop, win = sr // 100, sr // 25
     lo, hi = sr // 400, sr // 70  # pitch periods for 400 Hz down to 70 Hz
     count = len(x) // hop
     padded = np.concatenate([np.zeros(win // 2), x, np.zeros(win + hi)])
-    rms, pitched = np.zeros(count), np.zeros(count)
+    rms, pitched, period = np.zeros(count), np.zeros(count), np.zeros(count)
     for i in range(count):
         seg = padded[i * hop: i * hop + win + hi]
         a = seg[:win]
@@ -49,8 +59,16 @@ def vowel_mask(x, sr):
         rms[i] = np.sqrt(energy[win] / win)
         lags = np.correlate(seg, a, "valid")[lo:hi]
         other = (energy[win:] - energy[:-win])[lo:hi]
-        pitched[i] = np.max(lags / np.sqrt(energy[win] * other + 1e-9))
-    if not count:
+        score = lags / np.sqrt(energy[win] * other + 1e-9)
+        pitched[i] = np.max(score)
+        period[i] = lo + np.argmax(score)
+    return rms, pitched, period
+
+
+def vowel_mask(x, sr):
+    """Per 10 ms hop: True where the sound is loud and pitched, so it can be held."""
+    rms, pitched, _ = loudness_and_pitch(x, sr)
+    if not len(rms):
         return np.zeros(0, bool)
     mask = (pitched > 0.7) & (rms > 0.3 * np.percentile(rms, 95))
     # Leave the edges of each vowel alone, so attacks and consonants stay crisp.
@@ -150,6 +168,336 @@ def make_loop(audio, end, rate, seconds):
     return loop
 
 
+# ---------------------------------------------------------------- vocoder
+
+CHORD = 0.03     # seconds; notes this close together sing the same word
+CUT = 0.12       # seconds; how long a word rings on when the next one starts
+NOTES = "C C# D D# E F F# G G# A A# B".split()
+
+
+def split_words(line):
+    """The words of a line, one per note. A hyphen splits a word over two notes."""
+    return re.findall(r"[^\W_]+(?:['\u2019][^\W_]+)*", line)
+
+
+class WordShape:
+    """One word, taken apart so that it can be sung at any pitch and held.
+
+    Every 5 ms it stores the shape of the mouth as a filter. Pitched parts are rebuilt
+    by sending pulses at the note's pitch through it. The other consonants are kept.
+    """
+
+    def __init__(self, x, sr):
+        self.hop = sr // 200
+        self.size = 256
+        while self.size < 0.03 * sr:
+            self.size *= 2
+        rms, pitched, period = loudness_and_pitch(x, sr)
+        frames = max(2, len(x) // self.hop + 1)
+        at = np.arange(frames) / 2  # those measurements are 10 ms apart
+        if not len(rms) or np.max(rms) < 1e-5:
+            x, rms, pitched, period = np.zeros(1), np.zeros(1), np.zeros(1), np.ones(1)
+        voiced = ((pitched > 0.6) & (rms > 0.05 * np.max(rms))).astype(float)
+        self.pitched = np.sum(voiced) / 100  # seconds
+        if self.pitched < 0.05:  # whispered: sing its loudest part all the same
+            low = np.abs(band(x, sr, 200, 1500)) if len(x) > 1 else x
+            size = sr // 100
+            low = np.array([np.sum(low[i * size: (i + 1) * size]) for i in range(len(rms))])
+            middle = int(np.argmax(np.convolve(low, np.ones(5), "same")))
+            voiced[max(0, middle - 3): middle + 4] = 1
+        self.voiced = np.interp(at, np.arange(len(voiced)), voiced)
+        loud = np.interp(at, np.arange(len(rms)), rms)
+
+        win = int(0.025 * sr)
+        padded = np.concatenate([np.zeros(win // 2), x, np.zeros(win + self.hop * 2)])
+        rows = np.arange(frames)[:, None] * self.hop + np.arange(win)
+        seen = padded[np.minimum(rows, len(padded) - 1)] * np.hanning(win)
+        spectrum = np.log(np.abs(np.fft.rfft(seen, self.size)) + 1e-5)
+        # Smooth over the peaks of the spoken pitch, so none of it is left behind.
+        spoken = np.median(period[voiced > 0]) if voiced.any() else sr / 150
+        keep = min(max(8, int(0.6 * spoken)), self.size // 2)
+        target = spectrum
+        for _ in range(10):
+            cepstrum = np.fft.irfft(target)
+            cepstrum[:, keep:self.size - keep + 1] = 0
+            smooth = np.fft.rfft(cepstrum).real
+            target = np.maximum(spectrum, smooth)
+        cepstrum[:, 1:keep] *= 2      # starts at once, so it adds no delay
+        cepstrum[:, keep:] = 0
+        shape = np.exp(np.fft.rfft(cepstrum))
+        power = np.fft.irfft(shape)
+        shape *= (loud / np.sqrt(np.sum(power * power, 1) + 1e-12))[:, None]
+
+        shape[:, 0] = 0  # a constant offset is not sound, and thumps as it starts
+        # Hold the last vowel: the last clear peak in loudness below 3 kHz.
+        self.hold = None
+        freq = np.fft.rfftfreq(self.size, 1 / sr)
+        vowel = np.sum(np.abs(shape[:, (freq > 250) & (freq < 3000)]) ** 2, 1) ** 0.5
+        vowel = np.convolve(vowel * self.voiced, np.hanning(9) / 4, "same")
+        level = 1.0
+        if voiced.any():
+            peaks = [i for i in range(1, frames - 1) if self.voiced[i] > 0.99
+                     and vowel[i] >= vowel[i - 1] and vowel[i] > vowel[i + 1]
+                     and vowel[i] > 0.4 * np.max(vowel)]
+            self.hold = peaks[-1] if peaks else int(np.argmax(vowel))
+            self.voiced[self.hold] = 1
+            level = loud[self.hold]
+        gain = min(0.14 / max(level, 1e-4), 0.9 / max(np.max(np.abs(x)), 1e-4))
+        self.shape = (shape * gain).astype(np.complex64)
+        self.sound = (x * gain).astype(np.float32)
+        self.frames = frames
+        self.rate = sr
+
+    def level(self, pitch):
+        """How much louder or softer to sing, so that high notes do not get lost."""
+        if self.hold is None:
+            return 1.0
+        tones = np.arange(pitch, self.rate / 2, pitch) * self.size / self.rate
+        heard = np.interp(tones, np.arange(self.shape.shape[1]),
+                          np.abs(self.shape[self.hold]))
+        loud = np.sqrt(2 * np.sum(heard ** 2) * pitch / self.rate)
+        return float(np.clip((0.14 / max(loud, 1e-6)) ** 0.8, 0.5, 8))
+
+
+class SungWord:
+    """A word that is sounding now, on one note or on a chord."""
+
+    def __init__(self, data, rate, started, offset):
+        self.data, self.rate, self.started = data, rate, started
+        self.wait = offset      # samples until it starts
+        self.at = 0.0           # place in the word, in 5 ms steps
+        self.notes = {}         # note -> [samples to its next pulse, loudness, pitch's level]
+        self.held = True
+        self.release_in = None  # samples until the note ends
+        self.cut = None         # samples left before the next word has replaced it
+        self.tail = np.zeros(data.size, np.float32)
+
+    def add(self, note, velocity, offset):
+        if note not in self.notes:
+            level = self.data.level(440 * 2 ** ((note - 69) / 12))
+            self.notes[note] = [offset, 0.25 + 0.75 * velocity / 127, level]
+
+    def release(self, offset):
+        if self.held and self.release_in is None:
+            self.release_in = offset
+
+    def _path(self, frames):
+        """Where in the word each sample of this block is."""
+        data = self.data
+        wait, self.wait = min(self.wait, frames), max(0, self.wait - frames)
+        until = frames if self.release_in is None else min(self.release_in, frames)
+        until = max(until, wait) if self.held else wait
+        path = np.zeros(frames + 1)
+        steps = self.at + np.arange(until - wait + 1) / data.hop
+        if self.held and data.hold is not None:
+            steps = np.minimum(steps, max(data.hold, self.at))
+        path[wait: until + 1] = steps
+        path[until:] = steps[-1] + np.arange(frames - until + 1) / data.hop
+        if self.release_in is not None:
+            self.release_in -= frames
+            if self.release_in <= 0:
+                self.held, self.release_in = False, None
+        self.at = path[-1]
+        return path[:frames], wait
+
+    def render(self, frames):
+        """The next samples, and whether the word is over."""
+        data = self.data
+        path, wait = self._path(frames)
+        last = data.frames - 1
+        place = np.minimum(path, last - 1e-6)
+        voiced = np.interp(place, np.arange(data.frames), data.voiced)
+        out = np.zeros(frames + data.size, np.float32)
+        out[:data.size] = self.tail
+        level = np.mean([gain for _, gain, _ in self.notes.values()]) if self.notes else 1
+        # Consonants with no pitch: the word's own sound.
+        own = np.interp(path * data.hop, np.arange(len(data.sound)), data.sound, right=0)
+        own *= (1 - voiced) * level
+        own[:wait] = 0
+        out[:frames] += own
+        # Pitched parts: pulses at each note's pitch, through the shape of the mouth.
+        times, loud = [], []
+        for note, state in self.notes.items():
+            period = self.rate / (440 * 2 ** ((note - 69) / 12))
+            hits = np.arange(state[0], frames, period)
+            state[0] += len(hits) * period - frames
+            times.append(hits)
+            loud.append(np.full(len(hits), state[1] * state[2]
+                                * (period / len(self.notes)) ** 0.5))
+        if times:
+            times, loud = np.concatenate(times), np.concatenate(loud)
+            whole = times.astype(int)
+            loud = loud * voiced[whole] * (path[whole] < last)
+            use = loud > 1e-5
+            times, whole, loud = times[use], whole[use], loud[use]
+        if len(times):
+            low = place[whole].astype(int)
+            part = (place[whole] - low)[:, None]
+            shape = data.shape[low] * (1 - part) + data.shape[low + 1] * part
+            turn = -2j * np.pi / data.size * (times - whole)[:, None]
+            shape = shape * np.exp(turn * np.arange(shape.shape[1])) * loud[:, None]
+            for at, pulse in zip(whole, np.fft.irfft(shape, data.size)):
+                out[at: at + data.size] += pulse
+        self.tail = out[frames:].copy()
+        done = self.at >= last and np.max(np.abs(self.tail)) < 1e-4
+        sound = out[:frames]
+        if self.cut is not None:
+            full = CUT * self.rate
+            sound = sound * np.clip((self.cut - np.arange(frames)) / full, 0, 1)
+            self.cut -= frames
+            done = done or self.cut <= 0
+        return sound, done
+
+
+class Vocoder:
+    """Sings the next word on every note. Notes come from the MIDI thread, by time."""
+
+    def __init__(self, notify):
+        self.notify = notify
+        self.events = deque()   # (time, note, velocity or 0 for the end of a note)
+        self.words = []         # the text of every word in the file
+        self.shapes = {}        # text -> WordShape
+        self.next = 0
+        self.loop = False
+        self.sounding = []      # oldest first
+        self.silence = False
+        self.last_note = 48
+
+    def note(self, when, note, velocity):
+        self.events.append((when, note, velocity))
+
+    def stop(self):
+        self.events.clear()
+        self.silence = True
+
+    def render(self, frames, rate, now):
+        if self.silence:
+            self.silence = False
+            for word in self.sounding:
+                word.release(0)
+                word.cut = min(word.cut or 1e9, int(0.02 * rate))
+        while self.events:
+            when, note, velocity = self.events.popleft()
+            # Everything is one block late, so the rhythm between the notes is exact.
+            offset = int(min(max(frames - (now - when) * rate, 0), frames - 1))
+            if velocity:
+                self._start(when, note, velocity, offset, rate)
+            else:
+                self._end(note, offset)
+        if not self.sounding:
+            return None
+        out = np.zeros(frames, np.float32)
+        for word in list(self.sounding):
+            sound, done = word.render(frames)
+            out += sound
+            if done:
+                self.sounding.remove(word)
+        return out
+
+    def _start(self, when, note, velocity, offset, rate):
+        self.last_note = note
+        newest = self.sounding[-1] if self.sounding else None
+        if newest and newest.cut is None and when - newest.started < CHORD:
+            newest.add(note, velocity, offset)
+            return
+        if self.next >= len(self.words):
+            if not self.loop or not self.words:
+                self.notify("sung", None, note)
+                return
+            self.next = 0
+        index = self.next
+        self.next += 1
+        for word in self.sounding:
+            word.release(offset)
+            if word.cut is None:
+                word.cut = int(CUT * rate) + offset
+        data = self.shapes.get(self.words[index])
+        if data is not None:
+            word = SungWord(data, rate, when, offset)
+            word.add(note, velocity, offset)
+            self.sounding.append(word)
+        self.notify("sung", (index, when, data is not None), note)
+
+    def _end(self, note, offset):
+        for word in self.sounding:
+            if note in word.notes and word.held and word.release_in is None:
+                if len(word.notes) > 1:
+                    del word.notes[note]
+                else:
+                    word.release(offset)
+                return
+
+
+class MidiInput:
+    """Listens to MIDI inputs through Windows itself, so there is nothing to install."""
+
+    def __init__(self, choice, channel, on_note):
+        self.channel, self.on_note = channel, on_note
+        self.handles, self.names, self.failed = [], [], []
+        if os.name != "nt":
+            return
+        import ctypes
+        self.api = ctypes.WinDLL("winmm")
+        handle = ctypes.c_void_p
+        self.api.midiInOpen.argtypes = [ctypes.POINTER(handle), ctypes.c_uint, handle,
+                                        handle, ctypes.c_uint]
+        for name in ("midiInStart", "midiInStop", "midiInReset", "midiInClose"):
+            getattr(self.api, name).argtypes = [handle]
+        kind = ctypes.WINFUNCTYPE(None, handle, ctypes.c_uint, handle, handle, handle)
+        self.callback = kind(self._message)  # kept, or it would be thrown away
+        for number, name in enumerate(self.inputs()):
+            if choice and choice.lower() not in name.lower():
+                continue
+            port = handle()
+            error = self.api.midiInOpen(ctypes.byref(port), number,
+                                        ctypes.cast(self.callback, handle), None, 0x30000)
+            if error or self.api.midiInStart(port):
+                self.failed.append(name)
+            else:
+                self.handles.append(port)
+                self.names.append(name)
+
+    @staticmethod
+    def inputs():
+        """The names of the MIDI inputs that are plugged in now."""
+        if os.name != "nt":
+            return []
+        import ctypes
+
+        class Caps(ctypes.Structure):
+            _fields_ = [("maker", ctypes.c_ushort), ("product", ctypes.c_ushort),
+                        ("version", ctypes.c_uint), ("name", ctypes.c_wchar * 32),
+                        ("support", ctypes.c_uint)]
+
+        api, names = ctypes.WinDLL("winmm"), []
+        for number in range(api.midiInGetNumDevs()):
+            caps = Caps()
+            api.midiInGetDevCapsW(ctypes.c_size_t(number), ctypes.byref(caps),
+                                  ctypes.sizeof(caps))
+            names.append(caps.name)
+        return names
+
+    def _message(self, port, kind, _, data, stamp):
+        if kind != 0x3C3:  # only short messages; no clock or start and stop
+            return
+        data = data or 0
+        status, note, velocity = data & 0xFF, data >> 8 & 0x7F, data >> 16 & 0x7F
+        if self.channel and (status & 0x0F) + 1 != self.channel:
+            return
+        if status & 0xF0 == 0x90:
+            self.on_note(time.perf_counter(), note, velocity)
+        elif status & 0xF0 == 0x80:
+            self.on_note(time.perf_counter(), note, 0)
+
+    def close(self):
+        self.on_note = lambda *_: None
+        for port in self.handles:
+            self.api.midiInStop(port)
+            self.api.midiInReset(port)
+            self.api.midiInClose(port)
+        self.handles = []
+
+
 # ---------------------------------------------------------------- voice
 
 class Singer:
@@ -229,6 +577,10 @@ class Renderer(threading.Thread):
         self.next = 0
         self.version = 0
         self.new_voice = None
+        self.vocoder = None   # set while its words are wanted
+        self.shapes = {}      # word -> WordShape, shared with the vocoder
+        self.word_keys = {}   # word -> (voice, speed, rate) its shape was made with
+        self.rate = singer.rate
         self.wake = threading.Condition()
 
     def aim(self, index):
@@ -262,6 +614,40 @@ class Renderer(threading.Thread):
                     del store[key]
             self.wake.notify()
 
+    def use_words(self, vocoder, rate):
+        """Prepare the vocoder's words, before anything else. None goes back to lines."""
+        with self.wake:
+            self.vocoder, self.rate = vocoder, rate
+            self.wake.notify()
+
+    def words_prepared(self):
+        return sum(1 for word in self.vocoder.words if self._word_fresh(word))
+
+    def _word_key(self):
+        return self.singer, self.args.speed, self.rate
+
+    def _word_fresh(self, word):
+        return self.word_keys.get(word) == self._word_key()
+
+    def _sing(self, word):
+        key = self._word_key()
+        try:
+            shape = None
+            for _ in range(4):  # Piper varies, and some takes are too whispery to hold
+                sounds = self.singer.speak(word, key[1])
+                sound = np.concatenate(sounds) if sounds else np.zeros(0, np.float32)
+                take = WordShape(resample(sound, self.singer.rate, key[2]), key[2])
+                if shape is None or take.pitched > shape.pitched:
+                    shape = take
+                if shape.pitched >= 0.08:
+                    break
+            error = ""
+        except Exception as exc:  # one bad word must not end the show
+            shape, error = None, f"Could not sing {word}: {exc}"
+        self.shapes[word] = shape
+        self.word_keys[word] = key
+        self.notify("word", word, error)
+
     def prepared(self):
         return sum(1 for text in self.texts if self._fresh(text))
 
@@ -275,6 +661,11 @@ class Renderer(threading.Thread):
             return "voice", model
         if self.typed:
             return self.typed.pop(0)
+        if self.vocoder:
+            words, at = self.vocoder.words, self.vocoder.next
+            for word in words[at:] + words[:at]:
+                if not self._word_fresh(word):
+                    return ("sing",), word
         for text in self.texts[self.next:] + self.texts[:self.next]:
             if not self._fresh(text):
                 return text, text
@@ -291,6 +682,9 @@ class Renderer(threading.Thread):
             key, text = job
             if key == "voice":
                 self._load(text)
+                continue
+            if key == ("sing",):
+                self._sing(text)
                 continue
             error = ""
             try:
@@ -346,6 +740,7 @@ class Player:
         self.loop_source = None  # (audio, end), to change the length while it plays
         self.paused = None    # the rest of a line that was latched part way
         self.dropouts = 0
+        self.vocoder = None   # sings along when MIDI mode is on
         self.rate = rate
         extra = None
         if sys.platform == "win32":
@@ -371,11 +766,7 @@ class Player:
         self.stream.close()
 
     def fit(self, audio, rate):
-        if self.rate == rate or not len(audio):
-            return audio
-        count = int(len(audio) * self.rate / rate)
-        where = np.arange(count) * rate / self.rate
-        return np.interp(where, np.arange(len(audio)), audio).astype(np.float32)
+        return resample(audio, rate, self.rate)
 
     def play(self, entry, pressed, gap=0):
         """Play it now, or after `gap` seconds of silence. Returns the sound's own record."""
@@ -502,6 +893,10 @@ class Player:
         now = self.current
         if now is not None:
             self._line(now, out, frames, up, when)
+        if self.vocoder:
+            sung = self.vocoder.render(frames, self.rate, time.perf_counter())
+            if sung is not None:
+                out[:, 0] += sung
         out *= self.volume
         # A line sung over a held sound can be too loud together: round it off.
         over = np.abs(out) > 0.95
@@ -702,21 +1097,20 @@ class Settings:
             return choices[0]
         return choices[(choices.index(current) + way) % len(choices)]
 
-    def command(self):
-        """The options that start the app with these settings."""
+    def lines(self):
+        """The settings that can change during the show, as lines for the config file."""
         a = self.args
-        words = [f'"{self.file}"'] if self.file else []
-        words += [f'--voice "{self.voice}"', f"--hold {a.hold:g}", f"--speed {a.speed:g}",
-                  f"--gap {a.gap:g}",
-                  f"--scream {a.scream:g}", f"--latch {a.latch:g}", f"--fade {a.fade}",
-                  f"--volume {a.volume:g}"]
-        if a.scream_all:
-            words.append("--scream-all")
-        if a.device is not None:
-            words.append(f'--device "{a.device}"')
-        if a.latency != "low":
-            words.append(f"--latency {str(a.latency).replace('.0', '')}")
-        return " ".join(words)
+        return [f"lyrics = {self._short(self.file, HERE) if self.file else ''}",
+                f"voice = {self._short(self.voice, HERE / 'voices')}",
+                f"hold = {a.hold:g}", f"speed = {a.speed:g}", f"gap = {a.gap:g}",
+                f"scream = {a.scream:g}", f"scream_all = {'yes' if a.scream_all else 'no'}",
+                f"latch = {a.latch:g}", f"fade = {a.fade}", f"volume = {a.volume:g}",
+                f"device = {'' if a.device is None else a.device}",
+                f"latency = {a.latency if isinstance(a.latency, str) else format(a.latency, 'g')}"]
+
+    @staticmethod
+    def _short(path, folder):
+        return path.name if path.parent == folder.resolve() else str(path)
 
 
 class Show:
@@ -729,7 +1123,14 @@ class Show:
         self.renderer = Renderer(singer, lines, args, self._notify)
         self.player = Player(singer.rate, args, self._notify)
         self.loaded = self.settings.voice
-        self.mode = "type"          # or "line": one per press, or "read": keeps going
+        self.vocoder = Vocoder(self._notify)
+        self.vocoder.shapes = self.renderer.shapes
+        self.vocoder.loop = args.loop
+        self.midi = None            # the open MIDI inputs, in MIDI mode
+        self.word_lines = []        # which line each word is in, and its place there
+        self.sung = ""              # the last word, and its note
+        self.find_words()
+        self.mode = "type"          # or "line": one per press, "read": keeps going, "midi"
         self.reading = False        # read mode is under way
         self.pausing = False        # and will pause at the next sentence
         self.sound = None           # the player's record of the line being read
@@ -744,6 +1145,13 @@ class Show:
         self.waiting = None         # (key, time pressed, line index) not prepared in time
         self.typed_count = 0
         self.last_space = self.last_quit = -10.0
+        if args.mode != "type":
+            if lines:
+                self.mode = args.mode
+            else:
+                self.message = f"There is no lyrics file, so {args.mode} mode has to wait"
+            if self.mode == "midi":
+                self.midi_mode(True)
 
     @property
     def typing(self):
@@ -776,6 +1184,10 @@ class Show:
                         self.start(value, self.waiting[1])
                 elif kind == "voice":
                     self.voice_loaded(value, extra)
+                elif kind == "word" and extra:
+                    self.message = extra
+                elif kind == "sung":
+                    self.word_sung(value, extra)
                 elif kind == "sound":
                     self.delay = value
                 elif kind == "done" and value is self.sound and self.reading:
@@ -791,6 +1203,73 @@ class Show:
             sys.stdout.write("\x1b[?25h\x1b[?1049l")
             sys.stdout.flush()
             keyboard.restore()
+            if self.midi:
+                self.midi.close()
+
+    def find_words(self):
+        words, self.word_lines = [], []
+        for number, (_, text, _) in enumerate(self.lines):
+            for place, word in enumerate(split_words(text)):
+                words.append(word)
+                self.word_lines.append((number, place))
+        self.vocoder.next, self.vocoder.words = 0, words
+
+    def midi_mode(self, on):
+        """Listen to MIDI and sing its notes, or stop doing so."""
+        if self.midi:
+            self.midi.close()
+            self.midi = None
+        self.vocoder.stop()
+        self.renderer.use_words(self.vocoder if on else None, self.player.rate)
+        if on:
+            self.player.vocoder = self.vocoder
+            self.midi = MidiInput(self.args.midi, self.args.channel, self.vocoder.note)
+            if os.name != "nt":
+                self.message = "MIDI input works on Windows only. Space sings a word"
+            elif self.midi.failed:
+                self.message = ("Another program is using " + ", ".join(self.midi.failed))
+            elif not self.midi.names:
+                self.message = ("No MIDI input found. Plug it in, then press Tab until you "
+                                "are back in MIDI mode")
+
+    def word_sung(self, value, note):
+        name = f"{NOTES[note % 12]}{note // 12 - 1}"
+        if value is None:
+            self.message = "No words left. Home goes back to the first one"
+            return
+        index, _, ready = value
+        if index < len(self.vocoder.words):
+            self.sung = f"{self.vocoder.words[index]}   ({name})"
+        self.message = "" if ready else "That word was not prepared yet, so it was skipped"
+
+    def midi_key(self, key, pressed):
+        vocoder, count = self.vocoder, len(self.vocoder.words)
+        if key == "space":  # try a word without a MIDI device
+            if pressed - self.last_space > 0.15:
+                note = vocoder.last_note
+                vocoder.note(pressed, note, 100)
+                threading.Timer(0.3, vocoder.note, (pressed + 0.3, note, 0)).start()
+            self.last_space = pressed
+            return
+        at = min(vocoder.next, count - 1)
+        if key == "left":
+            vocoder.next = max(0, vocoder.next - 1)
+        elif key == "right":
+            vocoder.next = min(count, vocoder.next + 1)
+        elif key == "home":
+            vocoder.next = 0
+        elif key in ("up", "down") and count:
+            line, place = self.word_lines[at]
+            if key == "down":
+                later = [i for i in range(at, count) if self.word_lines[i][0] > line]
+                vocoder.next = later[0] if later else count
+            else:  # to the start of this line, or of the one before
+                if vocoder.next < count and place == 0:
+                    line = self.word_lines[max(0, at - 1)][0]
+                vocoder.next = next(i for i in range(count) if self.word_lines[i][0] == line)
+        else:
+            return
+        self.message = ""
 
     def start(self, key, pressed, index=None, gap=0):
         entry = self.renderer.ready.get(key)
@@ -883,6 +1362,8 @@ class Show:
         elif key == "enter":
             if self.now:
                 self.speak_text(self.now, pressed)
+        elif key == "space" and self.mode == "midi":
+            self.midi_key(key, pressed)
         elif key == "space" and self.lines:
             self.file_key(key, pressed)
         elif len(key) == 1:
@@ -898,12 +1379,15 @@ class Show:
             except OSError as exc:
                 self.message = f"Cannot read that file: {exc}"
         self.lines, self.next = lines, 0
+        self.find_words()
         self.stop_reading()
         self.player.drop_queued()
         self.player.rest = None
         if self.waiting and self.waiting[2] is not None:
             self.waiting = None
         if not lines:
+            if self.mode == "midi":
+                self.midi_mode(False)
             self.mode = "type"
         self.renderer.use_lines(lines)
 
@@ -927,6 +1411,9 @@ class Show:
             self.args.device, self.args.latency = old_device, old_latency
             self.player = Player(old_rate, self.args, self._notify)
             self.message = f"That sound output does not work: {exc}"
+        if self.mode == "midi":
+            self.player.vocoder = self.vocoder
+            self.renderer.use_words(self.vocoder, self.player.rate)
         if self.reading and not self.waiting:  # that cut the line off, so read it again
             self.pausing = False
             self.next = max(0, self.next - 1)
@@ -948,8 +1435,13 @@ class Show:
             elif self.lines:
                 if self.reading and not self.pausing:
                     self.read_key(pressed)  # leaving read mode pauses it
-                order = ["type", "line", "read"]
-                self.mode = order[(order.index(self.mode) + 1) % 3]
+                order = ["type", "line", "read", "midi"]
+                self.message = ""
+                if self.mode == "midi":
+                    self.midi_mode(False)
+                self.mode = order[(order.index(self.mode) + 1) % 4]
+                if self.mode == "midi":
+                    self.midi_mode(True)
             else:
                 self.message = "No lyrics file yet. Choose one in the settings, Ctrl+P"
         elif key == "latch" or (key in "lL" and letters):
@@ -966,11 +1458,14 @@ class Show:
             self.stop_reading()
             self.player.stop()
             self.player.release()
+            self.vocoder.stop()
             self.message = "Stopped"
         elif self.adjusting:
             self.settings_key(key, pressed)
         elif self.typing:
             self.type_key(key, pressed)
+        elif self.mode == "midi":
+            self.midi_key(key, pressed)
         else:
             self.file_key(key, pressed)
 
@@ -1050,7 +1545,7 @@ class Show:
                          "   Ctrl+P = close",
                          "30;46"))
             rows.append((" Enter = hear the last text again   Space = "
-                         + ("pause/read" if self.mode == "read" else "next line")
+                         + {"read": "pause/read", "midi": "next word"}.get(self.mode, "next line")
                          + "   L/R/F = latch/release/fade", "2"))
         elif self.typing:
             rows.append((" TYPE MODE   Enter = speak   Esc = stop"
@@ -1058,6 +1553,11 @@ class Show:
                          + ("   Up/Down = recall" if self.history else ""), "30;43"))
             rows.append((" Ctrl+L = latch   Ctrl+R = release   Ctrl+F = fade"
                          "   Ctrl+P = settings", "2"))
+        elif self.mode == "midi":
+            rows.append((" MIDI MODE   Each note = next word   Esc = stop   Tab = type mode",
+                         "30;44"))
+            rows.append((" Left/Right = word   Up/Down = line   Home = first word"
+                         "   Space = try a word   Ctrl+P = settings", "2"))
         else:
             if self.mode == "line":
                 rows.append((" LINE MODE   Space = next line   Esc = stop   Tab = read mode",
@@ -1069,7 +1569,7 @@ class Show:
                 rows.append((" READ MODE   Space = pause at the next sentence   Esc = stop",
                              "30;45"))
             else:
-                rows.append((" READ MODE   PAUSED   Space = read on   Tab = type mode",
+                rows.append((" READ MODE   PAUSED   Space = read on   Tab = MIDI mode",
                              "30;47"))
             rows.append((" L = latch   R = release   F = fade   Ctrl+P = settings"
                          "   Up/Down/Home",
@@ -1079,7 +1579,10 @@ class Show:
             rows.append((" FADING OUT" if self.player.loop_left else
                          f" LATCHED    {ctrl}R = release   {ctrl}F = fade out", "37;41"))
         rows.append(("", ""))
-        add("NOW" if self.player.busy or self.waiting else "LAST", self.now, "1;36")
+        if self.mode == "midi":
+            add("SUNG", self.sung, "1;36")
+        else:
+            add("NOW" if self.player.busy or self.waiting else "LAST", self.now, "1;36")
         rows.append(("", ""))
         if self.adjusting:
             top = self.renderer.singer.top
@@ -1089,7 +1592,9 @@ class Show:
                              f"{label:<19}{value}",
                              "1;33" if chosen else "0"))
             rows.append(("", ""))
-        if self.adjusting and self.next < len(self.lines):
+        if self.mode == "midi":
+            self.draw_words(add)
+        elif self.adjusting and self.next < len(self.lines):
             add("NEXT", self.lines[self.next][1], "2", 1)
         elif self.next < len(self.lines):
             number, text, verse = self.lines[self.next]
@@ -1107,7 +1612,12 @@ class Show:
             rows.append(("", ""))
         if self.message:
             add("", self.message, "1;31")
-        info = f"prepared {self.renderer.prepared()}/{len(self.lines)}"
+        if self.mode == "midi":
+            info = f"words prepared {self.renderer.words_prepared()}/{len(self.vocoder.words)}"
+            if self.midi and self.midi.names:
+                info += "   listening to " + ", ".join(self.midi.names)
+        else:
+            info = f"prepared {self.renderer.prepared()}/{len(self.lines)}"
         if self.delay is not None:
             info += f"   last delay {self.delay:.0f} ms"
         if self.player.dropouts:
@@ -1119,7 +1629,108 @@ class Show:
         sys.stdout.flush()
 
 
+    def draw_words(self, add):
+        at = self.vocoder.next
+        if at >= len(self.vocoder.words):
+            add("NEXT", "-- no words left --", "1;33")
+            return
+        line, place = self.word_lines[at]
+        first = at - place
+        words = self.vocoder.words[first: first + sum(1 for n, _ in self.word_lines
+                                                      if n == line)]
+        add("NEXT", self.vocoder.words[at], "1;33")
+        add("", " ".join(f"[{w}]" if i == place else w for i, w in enumerate(words)), "0")
+        if line + 1 < len(self.lines):
+            add("", self.lines[line + 1][1], "2", 1)
+
+
 # ---------------------------------------------------------------- start-up
+
+CONFIG = """\
+# Settings for sing.py, read when it starts.
+# Leave a value empty to use the default. Lines that start with # are ignored.
+
+# ---- What to perform ----
+
+# The lyrics file. A plain name is looked for in this folder.
+lyrics =
+# The voice, by its name in the voices folder. Only needed if there is more than one.
+voice =
+# The mode to start in: type, line, read or midi
+mode = type
+
+# ---- MIDI ----
+
+# Part of the name of the MIDI input to use, or all
+midi = all
+# The MIDI channel that sings, 1 to 16, or all
+channel = all
+# Start again after the last word: yes or no
+loop = no
+
+# ---- Sound ----
+
+# How many times longer to hold vowels, 1 to 20. 1 is off
+hold = 3
+# 1 is normal, 0.5 half as fast. 0.1 to 4, but Piper cannot go much above 1.4
+speed = 1
+# Silence between sentences in read mode, in ms, 0 to 5000
+gap = 300
+# Strength of the scream for lines that start with !, 0 to 1
+scream = 0.6
+# Scream every line: yes or no
+scream_all = no
+# Length of the latched sound in ms, 30 to 5000
+latch = 250
+# How many repeats a latched sound takes to fade out, 1 to 50
+fade = 5
+# 0 to 1
+volume = 0.9
+
+# ---- Sound output ----
+
+# Number or part of the name, from: sing.py --list-devices. Empty is the normal output
+device =
+# Sound buffer in ms, or low. Raise it (try 60) if the sound crackles
+latency = low
+"""
+
+
+def read_config(path):
+    """The settings in a config file, as text, under the names the options use."""
+    parser = configparser.ConfigParser(interpolation=None, delimiters=("=",),
+                                       comment_prefixes=("#", ";"))
+    known = [line.split(" =")[0] for line in CONFIG.splitlines() if " =" in line
+             and not line.startswith("#")]
+    try:
+        text = path.read_bytes().decode("utf-8-sig", "replace")
+        parser.read_string("[settings]\n" + text, str(path))
+    except OSError as exc:
+        sys.exit(f"Cannot read the settings: {exc}")
+    except configparser.DuplicateOptionError as exc:
+        sys.exit(f"{path}: {exc.option} is in there twice")
+    except configparser.Error as exc:
+        bad = getattr(exc, "errors", None)
+        where = f" near: {bad[0][1]}" if bad else ""
+        sys.exit(f"{path}: every setting needs the form  name = value{where}")
+    found = {}
+    for name, value in parser["settings"].items():
+        if name not in known:
+            sys.exit(f"{path}: unknown setting {name!r}. The settings are: {', '.join(known)}")
+        value = value.strip().strip('"')
+        if not value:
+            continue
+        if name in ("loop", "scream_all"):
+            if value.lower() not in ("yes", "no", "true", "false", "on", "off", "1", "0"):
+                sys.exit(f"{path}: {name} must be yes or no, not {value!r}")
+            value = value.lower() in ("yes", "true", "on", "1")
+        elif name in ("midi", "channel") and value.lower() == "all":
+            continue
+        elif name in ("lyrics", "voice") and (path.resolve().parent / value).is_file():
+            value = str(path.resolve().parent / value)
+        found["file" if name == "lyrics" else name] = value
+    return found
+
 
 def read_lyrics(path):
     raw = Path(path).read_bytes()
@@ -1175,6 +1786,10 @@ def save_wavs(folder, lines, singer, args):
 def main():
     parser = argparse.ArgumentParser(description="Speak or sing lyrics live with Piper.")
     parser.add_argument("file", nargs="?", help="lyrics, one line per press of the space bar")
+    parser.add_argument("--config", metavar="FILE",
+                        help="settings file to use (default settings.ini next to sing.py)")
+    parser.add_argument("--mode", choices=("type", "line", "read", "midi"), default="type",
+                        help="the mode to start in (default type)")
     parser.add_argument("--voice", help="voice name in the voices folder, or path to a .onnx")
     parser.add_argument("--hold", type=float, default=3.0,
                         help="how many times longer to hold vowels (default 3, 1 = off)")
@@ -1184,7 +1799,8 @@ def main():
                         help="silence between sentences when reading on (default 300)")
     parser.add_argument("--scream", type=float, default=0.6, metavar="AMOUNT",
                         help="strength for lines that start with ! (0 to 1, default 0.6)")
-    parser.add_argument("--scream-all", action="store_true", help="scream every line")
+    parser.add_argument("--scream-all", action=argparse.BooleanOptionalAction, default=False,
+                        help="scream every line")
     parser.add_argument("--latch", type=float, default=250, metavar="MS",
                         help="length of the sound that L holds, in ms (default 250)")
     parser.add_argument("--fade", type=int, default=5, metavar="REPEATS",
@@ -1193,16 +1809,36 @@ def main():
     parser.add_argument("--device", help="sound output: number or part of its name")
     parser.add_argument("--latency", default="low",
                         help="sound buffer in ms; raise it (try 60) if the sound crackles")
-    parser.add_argument("--list-devices", action="store_true", help="show sound outputs")
+    parser.add_argument("--midi", metavar="NAME",
+                        help="MIDI input, or part of its name (default all of them)")
+    parser.add_argument("--channel", type=int, default=0,
+                        help="MIDI channel to sing, 1 to 16 (default 0, all of them)")
+    parser.add_argument("--loop", action=argparse.BooleanOptionalAction, default=False,
+                        help="in MIDI mode, start again after the last word")
+    parser.add_argument("--list-devices", action="store_true",
+                        help="show sound outputs and MIDI inputs")
     parser.add_argument("--save", metavar="FOLDER",
                         help="write one WAV per line to FOLDER instead of performing")
+    parser.error = lambda text: sys.exit(f"Problem with a setting: {text}")
     args = parser.parse_args()
+    config = Path(args.config) if args.config else HERE / "settings.ini"
+    if not args.config and not config.exists():
+        try:
+            config.write_text(CONFIG, encoding="utf-8")
+        except OSError:  # a folder that cannot be written to: the defaults will do
+            pass
+    if args.config or config.exists():
+        parser.set_defaults(**read_config(config))
+        args = parser.parse_args()  # again, so that options win over the file
+    if args.mode not in ("type", "line", "read", "midi"):
+        parser.error("the mode is type, line, read or midi")
 
     if args.list_devices:
         import sounddevice as sd
         for i, dev in enumerate(sd.query_devices()):
             if dev["max_output_channels"]:
                 print(f"{i:3}  {dev['name']}  ({sd.query_hostapis(dev['hostapi'])['name']})")
+        print("MIDI inputs:", ", ".join(MidiInput.inputs()) or "none")
         return
     if not 1 <= args.hold <= 20 or not 0.1 <= args.speed <= 4 or not 0 <= args.volume <= 1:
         parser.error("use --hold 1 to 20, --speed 0.1 to 4, --volume 0 to 1")
@@ -1210,6 +1846,8 @@ def main():
         parser.error("use --latch 30 to 5000")
     if not 0 <= args.gap <= 5000:
         parser.error("use --gap 0 to 5000")
+    if not 0 <= args.channel <= 16:
+        parser.error("use --channel 1 to 16, or 0 for all")
     if not 1 <= args.fade <= 50:
         parser.error("use --fade 1 to 50")
     if not 0 <= args.scream <= 1:
@@ -1245,9 +1883,12 @@ def main():
         os.system("")  # turns on colour codes in older Windows consoles
         sys.stdout.reconfigure(errors="replace")
     show = Show(lines, singer, args, model)
+    before = show.settings.lines()
     show.run()
-    print("To start with these settings again, use these options after sing.py:")
-    print(show.settings.command())
+    changed = [line for line in show.settings.lines() if line not in before]
+    if changed:
+        print(f"You changed these settings. To keep them, put them in {config}:")
+        print("\n".join(changed))
 
 
 if __name__ == "__main__":

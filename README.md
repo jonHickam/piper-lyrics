@@ -1,16 +1,18 @@
 # Lyric singer
 
-Speaks lyrics live with a Piper voice, holding the vowels so a pitch corrector can turn them into robot singing. Once set up, it needs no internet.
+Speaks lyrics live with a Piper voice, holding the vowels so a pitch corrector can turn them into robot singing. It can also sing by itself, taking its notes from a MIDI sequencer or keyboard. Once set up, it needs no internet.
 
-## The three modes
+## The four modes
 
-Tab goes from one to the next, and the coloured bar at the top shows which one you are in. The app starts in type mode.
+Tab goes from one to the next, and the coloured bar at the top shows which one you are in. The app starts in type mode, unless the [settings file](#the-settings-file) says otherwise.
 
 1. **Type mode:** type text and press Enter to speak it.
 2. **Line mode:** each press of Space speaks the next line of the file.
 3. **Read mode:** Space starts reading the file, and it carries on by itself. Space again finishes the sentence and pauses. Space once more reads on from the next sentence.
 
-Line mode and read mode need a lyrics file, and share the same place in it.
+4. **MIDI mode:** each MIDI note sings the next word of the file at that pitch. See [Singing from MIDI](#singing-from-midi).
+
+The last three need a lyrics file. Line mode and read mode share the same place in it; MIDI mode keeps its own.
 
 ## Keys
 
@@ -18,7 +20,7 @@ Line mode and read mode need a lyrics file, and share the same place in it.
 | --- | --- | --- | --- |
 | Space | types a space | speak the next line | read on, or pause at the next sentence |
 | Enter | speak what you typed | nothing | nothing |
-| Tab | line mode | read mode | type mode, pausing at the next sentence |
+| Tab | line mode | read mode | MIDI mode, pausing at the next sentence |
 | Ctrl+L | latch: keep the sound that just played going | same, or just L | same, or just L |
 | Ctrl+R | release the latched sound at once | same, or just R | same, or just R |
 | Ctrl+F | fade the latched sound out | same, or just F | same, or just F |
@@ -39,6 +41,48 @@ In read mode:
 - There are 300 ms between sentences and lines, and three times that after a blank line. Change it with **Gap in reading** in the settings.
 - Esc stops at once. Space then goes on with the next line.
 - Reading waits while a sound is latched.
+
+## Singing from MIDI
+
+Connect the sequencer by USB, start the app with a lyrics file, and press Tab until the bar says MIDI MODE. The bottom line shows which inputs it is listening to.
+
+- **Note on** sings the next word at that note. **Note off** ends it. In between, the word's last vowel is held for as long as the note lasts.
+- **A chord** sings one word in harmony. Notes that start within 30 ms of each other count as a chord.
+- **Velocity** sets the loudness.
+- Only note messages are used. Clock, start, stop and everything else is ignored, so starting a pattern again does not go back to the first word: press Home for that.
+- **Two notes for one word:** put a hyphen in the lyrics. `tomb-stone` takes two notes.
+- **Short notes:** a word always plays to its end, unless the next note cuts it off. At fast tempos, use short words or raise **Speed**.
+- **Consonants come first.** In "street" the vowel arrives a little after the note does.
+- **Low notes are the clearest.** In a test with 24 words, speech recognition understood 22 at G2, 20 at C3, 18 at G3, 14 at C4 and 10 at G4.
+
+| Key | In MIDI mode |
+| --- | --- |
+| Left / Right | go back or on by one word, silently |
+| Up / Down | go to the start of a line |
+| Home | go to the first word |
+| Space | sing the next word without a MIDI device, at the last note played |
+| Esc | stop all sound, also a note that got stuck |
+
+**If other tracks use up words,** such as a drum track, set `channel` to the one that should sing. After the last word the app stops; set `loop = yes` to start again instead. These go in the [settings file](#the-settings-file).
+
+This voice is a vocoder: it is in tune by itself and does not need the pitch corrector. **Hold vowels** and the scream settings do not affect it. MIDI input works on Windows only, with nothing extra to install. Some MIDI devices can be used by only one program at a time, so close other music software if the app says an input is in use. If you plug the device in later, press Tab until you are back in MIDI mode.
+
+## The settings file
+
+The app reads `settings.ini`, next to `sing.py`, when it starts. It makes the file the first time you run it, with every setting explained and at its default. Edit it in Notepad, save, and start the app again. For example, to go straight into MIDI mode:
+
+    lyrics = tombstone.txt
+    mode = midi
+    midi = all
+    channel = 1
+    loop = no
+
+- **The mode to start in and the MIDI settings** are read only at the start. The lyrics file, voice and sound settings can also be changed while the app runs, see the next section.
+- **Changes made while it runs are not saved.** When you quit, the app shows them, ready to paste into the file.
+- **A mistake in the file** stops the app at the start, with a message that says what is wrong.
+- **One file per song:** make copies and choose one with `sing.py --config song2.ini`.
+- **Options win over the file**, such as `sing.py --channel 2`. `sing.py --help` lists them.
+- Git ignores `settings.ini`, so updating the app leaves yours alone. Other `.ini` files are not ignored.
 
 ## Changing settings during the show
 
@@ -62,7 +106,6 @@ Press Ctrl+P. Press a setting's letter to jump to it, or use Up and Down. Left a
 - In the panel, Enter speaks the last text again so you can hear the change. Space, L, R and F also work.
 - After a change, lines are prepared again in the background. Until a line is ready, Space plays it with the old settings instead of making you wait.
 - Changing the voice, sound output or buffer can interrupt the sound. Do that between songs.
-- When you quit, the app prints the options that start it with the same settings.
 
 **Speed limit:** Piper cannot make any sound shorter than a minimum, so above 1 it soon stops getting faster: at about 1.4 times with the small voice tested here. The panel shows your voice's limit when you pass it. Slower speeds are close to the number shown, but very short lines vary. The first time you move away from 1, the app measures the voice, which holds up new speech for a moment (1.7 seconds on a fast PC, longer on an old one). Do it before the show.
 
