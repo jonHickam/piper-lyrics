@@ -2,25 +2,41 @@
 
 Speaks lyrics live with a Piper voice, holding the vowels so a pitch corrector can turn them into robot singing. Once set up, it needs no internet.
 
+## The three modes
+
+Tab goes from one to the next, and the coloured bar at the top shows which one you are in. The app starts in type mode.
+
+1. **Type mode:** type text and press Enter to speak it.
+2. **Line mode:** each press of Space speaks the next line of the file.
+3. **Read mode:** Space starts reading the file, and it carries on by itself. Space again finishes the sentence and pauses. Space once more reads on from the next sentence.
+
+Line mode and read mode need a lyrics file, and share the same place in it.
+
 ## Keys
 
-It starts in **type mode**. Once a lyrics file is chosen, Tab switches to **file mode** and back. The coloured bar at the top shows which mode you are in, with the keys under it.
+| Key | Type mode | Line mode | Read mode |
+| --- | --- | --- | --- |
+| Space | types a space | speak the next line | read on, or pause at the next sentence |
+| Enter | speak what you typed | nothing | nothing |
+| Tab | line mode | read mode | type mode, pausing at the next sentence |
+| Ctrl+L | latch: keep the sound that just played going | same, or just L | same, or just L |
+| Ctrl+R | release the latched sound at once | same, or just R | same, or just R |
+| Ctrl+F | fade the latched sound out | same, or just F | same, or just F |
+| Ctrl+P | open or close the settings | same | same |
+| Esc | stop all sound, latched too | same | same |
+| Up / Down | nothing | move one line, silently | same |
+| Home | nothing | go to the top, silently | same |
+| Ctrl+C twice | quit | quit | quit |
 
-| Key | Type mode | File mode |
-| --- | --- | --- |
-| Enter | speak what you typed | nothing |
-| Space | types a space | speak the next line |
-| Tab | go to the lyrics file | go back to typing |
-| Ctrl+L | latch: keep the sound that just played going | same, or just L |
-| Ctrl+R | release the latched sound at once | same, or just R |
-| Ctrl+F | fade the latched sound out | same, or just F |
-| Ctrl+P | open or close the settings | same |
-| Esc | stop all sound, latched too | same |
-| Up / Down | nothing | move back or forward one line, silently |
-| Home | nothing | go to the top, silently |
-| Ctrl+C twice | quit | quit |
+To repeat a line, press Up, then Space.
 
-Switching modes keeps your place in the file and anything you have typed. To repeat a line in file mode, press Up, then Space.
+In read mode:
+
+- A pause waits for the end of the sentence, even inside a line that holds several. If you change your mind before then, Space cancels it.
+- A line without a full stop counts as one sentence.
+- There are 300 ms between sentences and lines, and three times that after a blank line. Change it with **Gap in reading** in the settings.
+- Esc stops at once. Space then goes on with the next line.
+- Reading waits while a sound is latched.
 
 ## Changing settings during the show
 
@@ -30,6 +46,7 @@ Press Ctrl+P. Press a setting's letter to jump to it, or use Up and Down. Left a
 | --- | --- | --- | --- |
 | H | Hold vowels | how many times longer vowels are held; 1 is off | `--hold 3` |
 | S | Speed | 1 is normal, 0.5 half as fast, 0.1 a tenth as fast | `--speed 1` |
+| G | Gap in reading | silence between sentences, 0 to 5000 ms | `--gap 300` |
 | C | Scream strength | for lines that start with `!`, 0 to 1 | `--scream 0.6` |
 | E | Scream every line | yes or no | `--scream-all` |
 | T | Latch length | length of the latched sound, 30 to 5000 ms | `--latch 250` |
@@ -49,9 +66,9 @@ Press Ctrl+P. Press a setting's letter to jump to it, or use Up and Down. Left a
 
 ## What happens when
 
-- **Blank lines** are skipped, so one press always gives one sung line. The screen says "new verse" when the next line follows a blank.
+- **Blank lines** are never spoken. In line mode, one press always gives one line. The screen says "new verse" when the next line follows a blank.
 - **End of file:** Space does nothing except show a message. It never wraps around to the top.
-- **Space while a line is playing** cuts that line off and starts the next one at once.
+- **Space while a line is playing,** in line mode, cuts that line off and starts the next one at once.
 - **Holding Space down, or bouncing it,** counts as one press. Presses less than 0.6 seconds apart are ignored.
 - **Space before a line is ready:** it plays as soon as it is. Lines are prepared in the background from start-up. Wait for `prepared 40/40` (or however many lines you have) before the show.
 
@@ -66,7 +83,7 @@ This is an effect on the normal voice (growl, overdrive and hiss), not a recorde
 
 ## Latching a sound
 
-Ctrl+L repeats the last 250 ms you heard until you end it. In file mode and in the settings, plain L, R and F work too.
+Ctrl+L repeats the last 250 ms you heard until you end it. Outside type mode, plain L, R and F work too.
 
 - **Release (R)** ends it at once. **Fade (F)** lets it die away over 5 more repeats. Change both lengths in the settings.
 - **During a line:** the line waits while the sound is held, and carries on after the release or fade.

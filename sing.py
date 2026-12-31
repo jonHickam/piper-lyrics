@@ -194,21 +194,26 @@ class Singer:
         return float(np.interp(wanted, self.lengths, self.scales))
 
     def shape(self, text, sentences, args):
+        """Returns the sound, and where each sentence after the first one starts."""
         amount = args.scream if args.scream_all or text.startswith("!") else 0
-        gap = np.zeros(self.rate // 5, np.float32)
-        parts = []
+        gap = np.zeros(int(self.rate * args.gap / 1000), np.float32)
+        parts, starts, size = [], [], 0
         for sound in sentences:
             if parts:
                 parts.append(gap)
+                starts.append(size + len(gap))
+                size += len(gap)
             parts.append(scream(hold_vowels(sound, self.rate, args.hold), self.rate, amount))
-        return np.concatenate(parts).astype(np.float32) if parts else gap[:0]
+            size += len(parts[-1])
+        sound = np.concatenate(parts).astype(np.float32) if parts else np.zeros(0, np.float32)
+        return sound, starts
 
 
 class Prepared:
     """Sound that is ready to play, and which version of the settings it was made with."""
 
-    def __init__(self, audio, rate, version):
-        self.audio, self.rate, self.version = audio, rate, version
+    def __init__(self, audio, starts, rate, version):
+        self.audio, self.starts, self.rate, self.version = audio, starts, rate, version
 
 
 class Renderer(threading.Thread):
@@ -289,12 +294,13 @@ class Renderer(threading.Thread):
                 continue
             error = ""
             try:
-                audio = self._make(text, args)
+                audio, starts = self._make(text, args)
             except Exception as exc:  # one bad line must not end the show
-                audio, error = np.zeros(0, np.float32), f"Could not speak that: {exc}"
+                audio, starts = np.zeros(0, np.float32), []
+                error = f"Could not speak that: {exc}"
             with self.wake:
                 if isinstance(key, tuple) or key in self.texts:
-                    self.ready[key] = Prepared(audio, self.singer.rate, version)
+                    self.ready[key] = Prepared(audio, starts, self.singer.rate, version)
             self.notify("ready", key, error)
 
     def _make(self, text, args):
@@ -328,7 +334,10 @@ class Player:
             latency = latency / 1000
         self.notify = notify
         self.volume = args.volume
-        self.current = None   # [audio, position, key time or None]
+        self.current = None   # [audio, position, key time or None, sentence starts]
+        self.queued = None    # [the next sound, samples of silence left before it]
+        self.stop_at = None   # position in the current sound where reading pauses
+        self.rest = None      # a sound that is paused between two sentences
         self.fading = None    # what was cut off, faded out over 10 ms
         self.last = None      # the most recent sound, which a latch can grab
         self.loop = None      # [audio, position] while latched
@@ -368,14 +377,41 @@ class Player:
         where = np.arange(count) * rate / self.rate
         return np.interp(where, np.arange(len(audio)), audio).astype(np.float32)
 
-    def play(self, audio, rate, pressed):
-        self.paused = None
-        self.last = item = [self.fit(audio, rate), 0, pressed]
-        self.fading, self.current = self.current, item
+    def play(self, entry, pressed, gap=0):
+        """Play it now, or after `gap` seconds of silence. Returns the sound's own record."""
+        starts = [int(at * self.rate / entry.rate) for at in entry.starts]
+        item = [self.fit(entry.audio, entry.rate), 0, pressed, starts]
+        self.paused = self.stop_at = self.rest = None
+        if gap:
+            self.queued = [item, int(gap * self.rate)]
+        else:
+            self.queued = None
+            self.last = item
+            self.fading, self.current = self.current, item
+        return item
 
     def stop(self):
-        self.paused = None
+        self.paused = self.stop_at = self.rest = self.queued = None
         self.fading, self.current = self.current, None
+
+    def drop_queued(self):
+        """Cancel a sound that has not started yet. Returns whether there was one."""
+        queued, self.queued = self.queued, None
+        return queued is not None
+
+    def pause_at_sentence(self):
+        """Pause at the next sentence, if this sound holds another one."""
+        item = self.current or self.paused
+        if item:
+            self.stop_at = next((at for at in item[3] if at > item[1]), None)
+
+    def resume(self):
+        """Carry on with a sound that was paused between sentences."""
+        item, self.rest = self.rest, None
+        if item:
+            item[2] = None
+            self.last = self.current = item
+        return item
 
     def latch(self, seconds):
         """Hold the sound that just played. A line in progress waits meanwhile."""
@@ -420,12 +456,12 @@ class Player:
     def _carry_on(self):
         paused, self.paused = self.paused, None
         if paused and paused[1] < len(paused[0]):
-            self.last = item = [paused[0], paused[1], None]
-            self.current = item
+            paused[2] = None
+            self.last = self.current = paused
 
     @property
     def busy(self):
-        return self.current is not None
+        return self.current is not None or self.queued is not None
 
     def _callback(self, out, frames, when, status):
         if status.output_underflow:
@@ -454,9 +490,15 @@ class Player:
                     if left[0] <= 0:
                         self.loop = self.loop_left = None
                         self._carry_on()
-                        self.notify("done", None, "")
+                        self.notify("faded", None, "")
                 held[1] = at + frames
                 out[:, 0] += part
+        queued = self.queued
+        if queued and not self.loop:
+            queued[1] -= frames
+            if queued[1] <= 0:
+                self.queued = None
+                self.last = self.current = queued[0]
         now = self.current
         if now is not None:
             self._line(now, out, frames, up, when)
@@ -468,22 +510,29 @@ class Player:
                 0.95 + 0.05 * np.tanh((np.abs(out[over]) - 0.95) / 0.05))
 
     def _line(self, now, out, frames, up, when):
-        audio, at, pressed = now
-        part = audio[at: at + frames]
+        audio, at, pressed, _ = now
+        stop = self.stop_at
+        pausing = stop is not None and stop <= at + frames
+        end = stop if pausing else at + frames
+        part = audio[at: end]
         if pressed is None:  # carrying on after a latch
             part = part.copy()
             part[:len(up)] *= up[:len(part)]
             now[2] = 0
         out[:len(part), 0] += part
-        now[1] = at + frames
+        now[1] = end
         if at == 0 and pressed:
             ahead = when.outputBufferDacTime - when.currentTime
             if not 0 < ahead < 2:
                 ahead = self.stream.latency
             self.notify("sound", (time.perf_counter() - pressed + ahead) * 1000, "")
-        if now[1] >= len(audio) and self.current is now:
+        if pausing and self.current is now:
+            self.stop_at = self.current = None
+            self.rest = now
+            self.notify("paused", now, "")
+        elif now[1] >= len(audio) and self.current is now:
             self.current = None
-            self.notify("done", None, "")
+            self.notify("done", now, "")
 
 
 # ---------------------------------------------------------------- keyboard
@@ -554,7 +603,7 @@ class Settings:
     """Everything that can be changed during the show. Values live in `args`."""
 
     # Letters that jump to a setting. L, R and F are taken: latch, release and fade.
-    KEYS = {"hold": "H", "speed": "S", "scream": "C", "scream_all": "E", "latch": "T",
+    KEYS = {"hold": "H", "speed": "S", "gap": "G", "scream": "C", "scream_all": "E", "latch": "T",
             "fade": "D", "volume": "V", "voice": "O", "file": "Y", "device": "U",
             "latency": "B"}
 
@@ -595,6 +644,7 @@ class Settings:
         delay = a.latency if isinstance(a.latency, str) else f"{a.latency:g} ms"
         return [("hold", "Hold vowels", f"{a.hold:g} x"),
                 ("speed", "Speed", speed),
+                ("gap", "Gap in reading", f"{a.gap:g} ms"),
                 ("scream", "Scream strength", f"{a.scream:g}"),
                 ("scream_all", "Scream every line", "yes" if a.scream_all else "no"),
                 ("latch", "Latch length", f"{a.latch:g} ms"),
@@ -620,6 +670,8 @@ class Settings:
             size = a.speed - 0.01 * (way < 0)
             a.speed = stepped(a.speed, way, 0.05 if size < 0.5 else 0.1 if size < 2 else 0.5,
                               0.1, 4)
+        elif name == "gap":
+            a.gap = stepped(a.gap, way, 50, 0, 5000)
         elif name == "scream":
             a.scream = stepped(a.scream, way, 0.1, 0, 1)
         elif name == "scream_all":
@@ -655,6 +707,7 @@ class Settings:
         a = self.args
         words = [f'"{self.file}"'] if self.file else []
         words += [f'--voice "{self.voice}"', f"--hold {a.hold:g}", f"--speed {a.speed:g}",
+                  f"--gap {a.gap:g}",
                   f"--scream {a.scream:g}", f"--latch {a.latch:g}", f"--fade {a.fade}",
                   f"--volume {a.volume:g}"]
         if a.scream_all:
@@ -676,7 +729,10 @@ class Show:
         self.renderer = Renderer(singer, lines, args, self._notify)
         self.player = Player(singer.rate, args, self._notify)
         self.loaded = self.settings.voice
-        self.typing = True
+        self.mode = "type"          # or "line": one per press, or "read": keeps going
+        self.reading = False        # read mode is under way
+        self.pausing = False        # and will pause at the next sentence
+        self.sound = None           # the player's record of the line being read
         self.draft = ""
         self.next = 0
         self.now = ""
@@ -685,6 +741,10 @@ class Show:
         self.waiting = None         # (key, time pressed, line index) not prepared in time
         self.typed_count = 0
         self.last_space = self.last_quit = -10.0
+
+    @property
+    def typing(self):
+        return self.mode == "type"
 
     def _notify(self, kind, value, extra):
         self.events.put((kind, value, extra))
@@ -715,6 +775,13 @@ class Show:
                     self.voice_loaded(value, extra)
                 elif kind == "sound":
                     self.delay = value
+                elif kind == "done" and value is self.sound and self.reading:
+                    if self.pausing:
+                        self.reading = self.pausing = False
+                    else:
+                        self.read_next()
+                elif kind == "paused" and value is self.sound:
+                    self.reading = self.pausing = False
                 if self.events.empty():
                     self.draw()
         finally:
@@ -722,7 +789,7 @@ class Show:
             sys.stdout.flush()
             keyboard.restore()
 
-    def start(self, key, pressed, index=None):
+    def start(self, key, pressed, index=None, gap=0):
         entry = self.renderer.ready.get(key)
         if entry is None:
             self.waiting = (key, pressed, index)
@@ -735,12 +802,53 @@ class Show:
         elif entry.version != self.renderer.version:
             self.message = "That line still had the old settings; the new ones are on their way"
         if len(entry.audio):
-            self.player.play(entry.audio, entry.rate, pressed)
+            self.sound = self.player.play(entry, pressed, gap)
         else:
             self.player.stop()
             self.message = "Nothing to speak in that line"
+            if self.reading:
+                self.sound = object()  # nothing to wait for, so go straight on
+                self._notify("done", self.sound, "")
+
+    def read_next(self, pressed=None):
+        """Read the next line of the file, after a gap unless a key asked for it."""
+        if self.next >= len(self.lines):
+            self.reading = self.pausing = False
+            self.message = "End of file. Home goes back to the top, Up goes back one line"
+            return
+        index = self.next
+        _, self.now, verse = self.lines[index]
+        self.next += 1
+        gap = 0 if pressed else self.args.gap / 1000 * (3 if verse else 1)
+        self.start(self.now, pressed, index, gap)
+        self.aim()
+
+    def read_key(self, pressed):
+        """The space bar in read mode: start, pause at the next sentence, or carry on."""
+        self.message = ""
+        if not self.reading:
+            self.reading, self.pausing = True, False
+            self.sound = self.player.resume() or self.sound
+            if not self.player.current:
+                self.read_next(pressed)
+            elif self.sound is not self.player.current:  # something else was playing
+                self.read_next(pressed)
+        elif self.pausing:
+            self.pausing, self.player.stop_at = False, None
+        elif self.player.drop_queued() or self.waiting:  # between two lines already
+            self.waiting = None
+            self.next -= 1
+            self.now = self.lines[self.next - 1][1] if self.next else ""
+            self.reading = False
+        else:
+            self.pausing = True
+            self.player.pause_at_sentence()
+
+    def stop_reading(self):
+        self.reading = self.pausing = False
 
     def speak_text(self, text, pressed):
+        self.stop_reading()
         self.typed_count += 1
         self.now = text
         job = ("typed", self.typed_count)
@@ -756,7 +864,7 @@ class Show:
             old_device, old_latency = self.args.device, self.args.latency
             name = settings.change(1 if key == "right" else -1)
             self.message = ""
-            if name in ("hold", "speed", "scream", "scream_all"):
+            if name in ("hold", "speed", "gap", "scream", "scream_all"):
                 self.renderer.settings_changed()
             elif name == "latch":
                 self.player.relatch(self.args.latch / 1000)
@@ -787,10 +895,13 @@ class Show:
             except OSError as exc:
                 self.message = f"Cannot read that file: {exc}"
         self.lines, self.next = lines, 0
+        self.stop_reading()
+        self.player.drop_queued()
+        self.player.rest = None
         if self.waiting and self.waiting[2] is not None:
             self.waiting = None
         if not lines:
-            self.typing = True
+            self.mode = "type"
         self.renderer.use_lines(lines)
 
     def voice_loaded(self, model, error):
@@ -813,6 +924,10 @@ class Show:
             self.args.device, self.args.latency = old_device, old_latency
             self.player = Player(old_rate, self.args, self._notify)
             self.message = f"That sound output does not work: {exc}"
+        if self.reading and not self.waiting:  # that cut the line off, so read it again
+            self.pausing = False
+            self.next = max(0, self.next - 1)
+            self.read_next()
 
     def on_key(self, key, pressed):
         letters = self.adjusting or not self.typing  # L, R and F are keys, not text
@@ -828,7 +943,10 @@ class Show:
             if self.adjusting:
                 self.adjusting = False
             elif self.lines:
-                self.typing = not self.typing
+                if self.reading and not self.pausing:
+                    self.read_key(pressed)  # leaving read mode pauses it
+                order = ["type", "line", "read"]
+                self.mode = order[(order.index(self.mode) + 1) % 3]
             else:
                 self.message = "No lyrics file yet. Choose one in the settings, Ctrl+P"
         elif key == "latch" or (key in "lL" and letters):
@@ -842,6 +960,7 @@ class Show:
             self.player.fade(self.args.fade)
         elif key == "esc":
             self.waiting = None
+            self.stop_reading()
             self.player.stop()
             self.player.release()
             self.message = "Stopped"
@@ -870,6 +989,9 @@ class Show:
             self.last_space = pressed
             if held:
                 return
+            if self.mode == "read":
+                self.read_key(pressed)
+                return
             if self.next >= len(self.lines):
                 self.message = "End of file. Home goes back to the top, Up goes back one line"
                 return
@@ -885,6 +1007,12 @@ class Show:
             self.next = 0
         else:
             return
+        if key != "space":
+            self.player.rest = None  # you moved, so do not finish the paused line
+            self.message = ""
+        self.aim()
+
+    def aim(self):
         # A line you are already waiting for comes before the ones after it.
         behind = self.waiting and self.waiting[2] is not None
         self.renderer.aim(self.waiting[2] if behind else self.next)
@@ -900,16 +1028,30 @@ class Show:
                 rows.append((f"{label if i == 0 else '':<8}{part}", style))
 
         if self.adjusting:
-            rows.append((" SETTINGS   Letter or Up/Down = choose   Left/Right = change   Ctrl+P = close",
+            rows.append((" SETTINGS   Letter or Up/Down = choose   Left/Right = change"
+                         "   Ctrl+P = close",
                          "30;46"))
-            rows.append((" Enter = hear the last text again   Space = next line"
-                         "   L/R/F = latch/release/fade", "2"))
+            rows.append((" Enter = hear the last text again   Space = "
+                         + ("pause/read" if self.mode == "read" else "next line")
+                         + "   L/R/F = latch/release/fade", "2"))
         elif self.typing:
             rows.append((" TYPE MODE   Enter = speak   Esc = stop"
-                         + ("   Tab = lyrics file" if self.lines else ""), "30;43"))
-            rows.append((" Ctrl+L = latch   Ctrl+R = release   Ctrl+F = fade   Ctrl+P = settings", "2"))
+                         + ("   Tab = line mode" if self.lines else ""), "30;43"))
+            rows.append((" Ctrl+L = latch   Ctrl+R = release   Ctrl+F = fade"
+                         "   Ctrl+P = settings", "2"))
         else:
-            rows.append((" FILE MODE   Space = next line   Esc = stop   Tab = type", "30;42"))
+            if self.mode == "line":
+                rows.append((" LINE MODE   Space = next line   Esc = stop   Tab = read mode",
+                             "30;42"))
+            elif self.pausing:
+                rows.append((" READ MODE   Pausing after this sentence   Space = keep going",
+                             "30;45"))
+            elif self.reading:
+                rows.append((" READ MODE   Space = pause at the next sentence   Esc = stop",
+                             "30;45"))
+            else:
+                rows.append((" READ MODE   PAUSED   Space = read on   Tab = type mode",
+                             "30;47"))
             rows.append((" L = latch   R = release   F = fade   Ctrl+P = settings"
                          "   Up/Down/Home",
                          "2"))
@@ -1005,7 +1147,8 @@ def save_wavs(folder, lines, singer, args):
             out.setnchannels(1)
             out.setsampwidth(2)
             out.setframerate(singer.rate)
-            audio = singer.shape(text, singer.speak(text, args.speed), args) * args.volume
+            audio, _ = singer.shape(text, singer.speak(text, args.speed), args)
+            audio = audio * args.volume
             out.writeframes((audio * 32767).astype("<i2").tobytes())
         print(path, text)
 
@@ -1018,6 +1161,8 @@ def main():
                         help="how many times longer to hold vowels (default 3, 1 = off)")
     parser.add_argument("--speed", type=float, default=1.0,
                         help="0.1 is a tenth as fast; above 1 Piper has a limit (0.1 to 4)")
+    parser.add_argument("--gap", type=float, default=300, metavar="MS",
+                        help="silence between sentences when reading on (default 300)")
     parser.add_argument("--scream", type=float, default=0.6, metavar="AMOUNT",
                         help="strength for lines that start with ! (0 to 1, default 0.6)")
     parser.add_argument("--scream-all", action="store_true", help="scream every line")
@@ -1044,6 +1189,8 @@ def main():
         parser.error("use --hold 1 to 20, --speed 0.1 to 4, --volume 0 to 1")
     if not 30 <= args.latch <= 5000:
         parser.error("use --latch 30 to 5000")
+    if not 0 <= args.gap <= 5000:
+        parser.error("use --gap 0 to 5000")
     if not 1 <= args.fade <= 50:
         parser.error("use --fade 1 to 50")
     if not 0 <= args.scream <= 1:
