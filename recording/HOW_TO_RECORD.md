@@ -2,12 +2,15 @@
 
 Sing `script.txt` from top to bottom into one or two long WAV files. They get cut into lines afterwards.
 
+The 180 lines were written by human authors, in out-of-copyright books. They do not rhyme and do not tell a story: they are there for their mix of sounds. See `SOURCE.md` for where they come from and their licence. Allow about 20 minutes, plus breaks and retakes.
+
 ## How to sing it
 
 - Sing forcefully, the way you would on stage, with **the same energy on every line**.
 - **Stay close to one comfortable note.** The pitch corrector adds the tune later.
 - Hold the vowels a little longer than in speech, and keep the words clear.
 - Sing exactly what is written.
+- Some questions end in a full stop, as in the original. Sing them like any other line.
 
 ## So the lines can be cut apart
 
