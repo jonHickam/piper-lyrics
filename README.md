@@ -4,21 +4,48 @@ Speaks lyrics live with a Piper voice, holding the vowels so a pitch corrector c
 
 ## Keys
 
-It starts in **file mode**. The coloured bar at the top always shows which mode you are in.
+It starts in **type mode**. Once a lyrics file is chosen, Tab switches to **file mode** and back. The coloured bar at the top shows which mode you are in, with the keys under it.
 
-| Key | File mode | Type mode |
+| Key | Type mode | File mode |
 | --- | --- | --- |
-| Space | speak the next line | types a space |
-| Tab | go to type mode | go back to the file, keeping your place and what you typed |
-| Enter | nothing | speak what you typed |
-| L (Ctrl+L in type mode) | latch: keep the sound that just played going | types an L; use Ctrl+L |
-| R (Ctrl+R in type mode) | release the latched sound | types an R; use Ctrl+R |
-| Esc | stop all sound, latched too | stop all sound, latched too |
-| Up / Down | move back or forward one line, silently | nothing |
-| Home | go to the top, silently | nothing |
+| Enter | speak what you typed | nothing |
+| Space | types a space | speak the next line |
+| Tab | go to the lyrics file | go back to typing |
+| Ctrl+L | latch: keep the sound that just played going | same, or just L |
+| Ctrl+R | release the latched sound at once | same, or just R |
+| Ctrl+F | fade the latched sound out | same, or just F |
+| Ctrl+P | open or close the settings | same |
+| Esc | stop all sound, latched too | same |
+| Up / Down | nothing | move back or forward one line, silently |
+| Home | nothing | go to the top, silently |
 | Ctrl+C twice | quit | quit |
 
-To repeat a line, press Up, then Space.
+Switching modes keeps your place in the file and anything you have typed. To repeat a line in file mode, press Up, then Space.
+
+## Changing settings during the show
+
+Press Ctrl+P. Up and Down choose a setting, Left and Right change it, and it takes effect straight away. Ctrl+P closes the panel.
+
+| Setting | What it does | Option at start-up |
+| --- | --- | --- |
+| Hold vowels | how many times longer vowels are held; 1 is off | `--hold 3` |
+| Speed | 1 is normal, 0.5 half as fast, 0.1 a tenth as fast | `--speed 1` |
+| Scream strength | for lines that start with `!`, 0 to 1 | `--scream 0.6` |
+| Scream every line | yes or no | `--scream-all` |
+| Latch length | length of the latched sound, 30 to 5000 ms | `--latch 250` |
+| Fade length | how many repeats a fade takes, 1 to 50 | `--fade 5` |
+| Volume | 0 to 100 % | `--volume 0.9` (0 to 1) |
+| Voice | any voice in the `voices` folder | `--voice NAME` |
+| Lyrics file | any `.txt` file in this folder, or none | the file's name |
+| Sound output | where the sound goes | `--device 8` |
+| Sound buffer | raise it if the sound crackles or the screen reports dropouts | `--latency 60` |
+
+- In the panel, Enter speaks the last text again so you can hear the change. Space, L, R and F also work.
+- After a change, lines are prepared again in the background. Until a line is ready, Space plays it with the old settings instead of making you wait.
+- Changing the voice, sound output or buffer can interrupt the sound. Do that between songs.
+- When you quit, the app prints the options that start it with the same settings.
+
+**Speed limit:** Piper cannot make any sound shorter than a minimum, so above 1 it soon stops getting faster: at about 1.4 times with the small voice tested here. The panel shows your voice's limit when you pass it. Slower speeds are close to the number shown, but very short lines vary. The first time you move away from 1, the app measures the voice, which holds up new speech for a moment (1.7 seconds on a fast PC, longer on an old one). Do it before the show.
 
 ## What happens when
 
@@ -35,30 +62,31 @@ Start a line with `!` to scream it, in the file or in type mode. The `!` is not 
     I was built to sing for you
     !Turn me up and turn me round
 
-This is an effect on the normal voice (growl, overdrive and hiss), not a recorded scream. More strength sounds rougher but gives the pitch corrector less to follow. If the corrector jumps around, try `--scream 0.3`.
+This is an effect on the normal voice (growl, overdrive and hiss), not a recorded scream. More strength sounds rougher but gives the pitch corrector less to follow. If the corrector jumps around, lower the scream strength to 0.3.
 
 ## Latching a sound
 
-Press L and the last 250 ms you heard repeats until you press R. The screen shows a red LATCHED bar.
+Ctrl+L repeats the last 250 ms you heard until you end it. In file mode and in the settings, plain L, R and F work too.
 
-- **During a line:** the line waits while the sound is held. R carries on from where it stopped.
-- **After a line:** L holds the end of it. R gives silence.
-- **Space while latched** sings the next line over the held sound, and drops the rest of a waiting line. A pitch corrector that follows one voice may get confused by two at once, so release first if you use one.
+- **Release (R)** ends it at once. **Fade (F)** lets it die away over 5 more repeats. Change both lengths in the settings.
+- **During a line:** the line waits while the sound is held, and carries on after the release or fade.
+- **After a line:** the end of the line is held, and release or fade ends in silence.
+- **A new line while latched** sings over the held sound, and drops the rest of a waiting line. A pitch corrector that follows one voice may get confused by two at once.
 - L does nothing while a sound is already latched, so holding the key down is safe.
 
-Change the length with `--latch 400` (in ms, 30 to 5000). For a smooth held note, press L during a vowel. Short lengths sound like a buzz, long ones like a repeating stutter.
+For a smooth held note, latch during a vowel. Short lengths sound like a buzz, long ones like a repeating stutter.
 
 ## Set up the laptop
 
 You need the internet for this part only.
 
-1. Install 64-bit Python from python.org. Version 3.11 is a good choice for an old machine. On Windows, tick "Add Python to PATH".
+1. Install 64-bit **Python 3.13** from python.org. Versions 3.11 to 3.14 also work. Newer ones do not yet, because onnxruntime (a package Piper needs) has no version for them. It can sit alongside another Python.
 2. Copy this folder to the laptop and open a terminal in it.
 3. Create the environment and install the packages:
 
    Windows:
 
-       python -m venv venv
+       py -3.13 -m venv --clear venv
        venv\Scripts\python -m pip install piper-tts sounddevice
 
    Mac or Linux (on Linux, first install `libportaudio2` with your package manager):
@@ -66,10 +94,48 @@ You need the internet for this part only.
        python3 -m venv venv
        venv/bin/python -m pip install piper-tts sounddevice
 
-4. Put your voice in the `voices` folder. A voice is two files: `NAME.onnx` and `NAME.onnx.json`.
+   If this ends with `ResolutionImpossible` and names `onnxruntime`, the environment has the wrong Python. Check it with `venv\Scripts\python --version`, then repeat this step with Python 3.13.
+
+4. Add a voice. See [Get a voice](#get-a-voice).
 5. Turn off Wi-Fi and do a full run-through, to prove it works offline.
 
-Limits to check first: 32-bit Windows will not work, because Piper has no package for it. Windows 7 is too old for the Python version Piper needs. The newest onnxruntime (a package Piper needs) has no Intel Mac version, so on an Intel Mac use Python 3.11 so that pip can pick an older one; this is untested.
+Limits to check first: 32-bit Windows will not work, because Piper has no package for it. Windows 7 is too old for the Python version Piper needs. The newest onnxruntime has no Intel Mac version, so on an Intel Mac use Python 3.11 so that pip can pick an older one; this is untested.
+
+## Get a voice
+
+A voice is two files that must sit together in the `voices` folder: `NAME.onnx` (the voice, usually about 60 MB) and `NAME.onnx.json` (its settings). Neither is included in this repository.
+
+### From the main Piper collection
+
+1. Listen to the [samples](https://rhasspy.github.io/piper-samples) and note the voice's full name, such as `en_US-joe-medium`.
+2. In this folder, download it:
+
+   Windows:
+
+       venv\Scripts\python -m piper_tts.download_voices en_US-joe-medium --data-dir voices
+
+   Mac or Linux:
+
+       venv/bin/python -m piper_tts.download_voices en_US-joe-medium --data-dir voices
+
+To list every voice name, run the same command without a name: `venv\Scripts\python -m piper_tts.download_voices`
+
+### From someone else's page on Hugging Face
+
+1. Search [Hugging Face](https://huggingface.co/models?search=piper) and open a voice's page. It must be a Piper voice with a `.onnx` file; `.ckpt`, `.pt` and `.gguf` files will not work here.
+2. Open the **Files and versions** tab and use the download arrow beside the `.onnx` file and its `.json` file.
+3. Move both into the `voices` folder.
+4. Check the names. The settings file must have the voice file's full name plus `.json`: `robot.onnx` goes with `robot.onnx.json`. If it is called `config.json` or `robot.json`, rename it. Windows may hide file endings; in File Explorer turn on **View > File name extensions**.
+
+Anyone can upload there, so read the page and licence, and prefer voices with a clear author.
+
+### Use it
+
+With one voice in the folder, the app finds it by itself. With several, choose in the settings, or name one at start-up without `.onnx`:
+
+    venv\Scripts\python sing.py sample_lyrics.txt --voice en_US-joe-medium
+
+On an old laptop, `medium`, `low` and `x_low` voices respond faster to typed text than `high` ones. Check the [licence](#voice-licences) before performing in public.
 
 ## Run it
 
@@ -77,18 +143,11 @@ Windows (on Mac or Linux use `venv/bin/python`):
 
     venv\Scripts\python sing.py sample_lyrics.txt
 
-With no file, it starts in type mode. With several voices in the folder, add `--voice NAME`.
+The file is optional: you can choose one later in the settings. All the settings above can also be given as options here. There are two more:
 
 | Option | What it does |
 | --- | --- |
-| `--hold 5` | hold vowels 5 times longer. Default 3; 1 is normal speech |
-| `--slow 1.3` | slow everything down, consonants included |
-| `--scream 0.8` | strength of lines that start with `!`, from 0 to 1. Default 0.6 |
-| `--scream-all` | scream every line |
-| `--latch 400` | length of the latched sound in ms. Default 250 |
-| `--list-devices` | list the sound outputs |
-| `--device 8` | use that output, by number or part of its name |
-| `--latency 60` | bigger sound buffer, in ms. Try it if the sound crackles or the screen reports dropouts |
+| `--list-devices` | list the sound outputs, for `--device` |
 | `--save FOLDER` | write one WAV per line instead of performing |
 
 ## Getting to the pitch corrector

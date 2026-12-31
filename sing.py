@@ -62,11 +62,10 @@ def vowel_mask(x, sr):
 
 def hold_vowels(x, sr, hold):
     """Make vowels `hold` times longer at the same pitch; copy the rest unchanged."""
-    win, search = sr // 25, sr // 100
+    win, search, hop = sr // 25, sr // 100, sr // 100
     step = win // 2
     if hold <= 1 or len(x) < 2 * win:
         return x
-    hop = sr // 100
     mask = vowel_mask(x, sr)
     lengths = np.where(mask, hold, 1.0) * hop
     out_edges = np.concatenate([[0.0], np.cumsum(lengths)])
@@ -154,41 +153,77 @@ def make_loop(audio, end, rate, seconds):
 # ---------------------------------------------------------------- voice
 
 class Singer:
-    def __init__(self, model, hold, slow, volume, scream_amount=0.6, scream_all=False):
-        from piper_tts import PiperVoice, SynthesisConfig
+    """A loaded voice. Speaking is slow and shaping is quick, so they are separate."""
+
+    def __init__(self, model):
+        from piper_tts import PiperVoice
 
         self.voice = PiperVoice.load(model)
         self.rate = self.voice.config.sample_rate
-        self.hold = hold
-        self.scream_amount = scream_amount
-        self.scream_all = scream_all
-        self.config = SynthesisConfig(
-            length_scale=self.voice.config.length_scale * slow, volume=volume)
-        self.render("ready")  # the first sentence is slow, so get it over with now
+        self.top = None   # fastest speed this voice can reach, once measured
+        self.speak("ready", 1)  # the first sentence is slow, so get it over with now
 
-    def render(self, text):
+    def speak(self, text, speed):
+        scale = 1 if speed == 1 else self._scale(speed)
+        return [trim_silence(x, self.rate) for x in self._piper(text.lstrip("! "), scale)]
+
+    def _piper(self, text, scale):
+        from piper_tts import SynthesisConfig
+
+        config = SynthesisConfig(length_scale=self.voice.config.length_scale * scale)
+        return [chunk.audio_float_array for chunk in self.voice.synthesize(text, config)]
+
+    def _scale(self, speed):
+        """The Piper setting that really gives `speed`.
+
+        Piper never makes a sound shorter than a minimum, so its own scale is far from
+        exact, and has a limit. Measure this voice once, on first use, to correct it.
+        """
+        if self.top is None:
+            text = "Every wire and every tune will carry me along the river"
+            self.scales = np.array([0.05, 0.4, 0.7, 1, 2, 5])
+            self.lengths = np.array([np.mean([sum(map(len, self._piper(text, scale)))
+                                              for _ in range(3 if scale <= 2 else 1)])
+                                     for scale in self.scales])
+            self.lengths = np.maximum.accumulate(self.lengths / self.lengths[3])
+            self.top = 1 / self.lengths[0]
+        wanted = 1 / speed
+        if wanted > self.lengths[-1]:  # a straight line from here on
+            slope = np.diff(self.lengths)[-1] / np.diff(self.scales)[-1]
+            return self.scales[-1] + (wanted - self.lengths[-1]) / slope
+        return float(np.interp(wanted, self.lengths, self.scales))
+
+    def shape(self, text, sentences, args):
+        amount = args.scream if args.scream_all or text.startswith("!") else 0
         gap = np.zeros(self.rate // 5, np.float32)
         parts = []
-        amount = self.scream_amount if self.scream_all or text.startswith("!") else 0
-        text = text.lstrip("! ")
-        for chunk in self.voice.synthesize(text, self.config):
+        for sound in sentences:
             if parts:
                 parts.append(gap)
-            sound = trim_silence(chunk.audio_float_array, self.rate)
-            sound = hold_vowels(sound, self.rate, self.hold)
-            parts.append(scream(sound, self.rate, amount))
+            parts.append(scream(hold_vowels(sound, self.rate, args.hold), self.rate, amount))
         return np.concatenate(parts).astype(np.float32) if parts else gap[:0]
+
+
+class Prepared:
+    """Sound that is ready to play, and which version of the settings it was made with."""
+
+    def __init__(self, audio, rate, version):
+        self.audio, self.rate, self.version = audio, rate, version
 
 
 class Renderer(threading.Thread):
     """Prepares sound in the background: typed text first, then the lines ahead."""
 
-    def __init__(self, singer, lines, notify):
+    def __init__(self, singer, lines, args, notify):
         super().__init__(daemon=True)
-        self.singer, self.lines, self.notify = singer, lines, notify
-        self.ready = {}   # line index, or ("typed", n) -> audio
-        self.typed = []   # [(key, text)]
+        self.singer, self.args, self.notify = singer, args, notify
+        self.texts = [text for _, text, _ in lines]
+        self.ready = {}    # line text, or ("typed", n) -> Prepared
+        self.spoken = {}   # line text -> (voice, speed, sentences), before shaping
+        self.typed = []    # [(key, text)]
         self.next = 0
+        self.version = 0
+        self.new_voice = None
         self.wake = threading.Condition()
 
     def aim(self, index):
@@ -201,13 +236,43 @@ class Renderer(threading.Thread):
             self.typed.append((key, text))
             self.wake.notify()
 
+    def settings_changed(self):
+        """Redo every line. The old sound stays playable until its new one is ready."""
+        with self.wake:
+            self.version += 1
+            self.wake.notify()
+
+    def use_voice(self, model):
+        with self.wake:
+            self.new_voice = model
+            self.wake.notify()
+
+    def use_lines(self, lines):
+        with self.wake:
+            self.texts = [text for _, text, _ in lines]
+            self.next = 0
+            keep = set(self.texts)
+            for store in (self.ready, self.spoken):
+                for key in [k for k in store if k not in keep]:
+                    del store[key]
+            self.wake.notify()
+
+    def prepared(self):
+        return sum(1 for text in self.texts if self._fresh(text))
+
+    def _fresh(self, text):
+        entry = self.ready.get(text)
+        return entry is not None and entry.version == self.version
+
     def _job(self):
+        if self.new_voice:
+            model, self.new_voice = self.new_voice, None
+            return "voice", model
         if self.typed:
             return self.typed.pop(0)
-        count = len(self.lines)
-        for i in list(range(self.next, count)) + list(range(min(self.next, count))):
-            if i not in self.ready:
-                return i, self.lines[i][1]
+        for text in self.texts[self.next:] + self.texts[:self.next]:
+            if not self._fresh(text):
+                return text, text
         return None
 
     def run(self):
@@ -217,14 +282,37 @@ class Renderer(threading.Thread):
                 while job is None:
                     self.wake.wait()
                     job = self._job()
+                version, args = self.version, argparse.Namespace(**vars(self.args))
             key, text = job
+            if key == "voice":
+                self._load(text)
+                continue
             error = ""
             try:
-                audio = self.singer.render(text)
+                audio = self._make(text, args)
             except Exception as exc:  # one bad line must not end the show
                 audio, error = np.zeros(0, np.float32), f"Could not speak that: {exc}"
-            self.ready[key] = audio
+            with self.wake:
+                if isinstance(key, tuple) or key in self.texts:
+                    self.ready[key] = Prepared(audio, self.singer.rate, version)
             self.notify("ready", key, error)
+
+    def _make(self, text, args):
+        voice, speed, sentences = self.spoken.get(text, (None, None, None))
+        if voice is not self.singer or speed != args.speed:
+            sentences = self.singer.speak(text, args.speed)
+            if text in self.texts:
+                self.spoken[text] = (self.singer, args.speed, sentences)
+        return self.singer.shape(text, sentences, args)
+
+    def _load(self, model):
+        try:
+            self.singer = Singer(model)
+        except Exception as exc:
+            self.notify("voice", None, f"Could not load that voice: {exc}")
+            return
+        self.settings_changed()
+        self.notify("voice", model, "")
 
 
 # ---------------------------------------------------------------- sound output
@@ -232,18 +320,24 @@ class Renderer(threading.Thread):
 class Player:
     """One output stream that stays open, so a key press only swaps the sound in."""
 
-    def __init__(self, rate, device, latency, notify):
+    def __init__(self, rate, args, notify):
         import sounddevice as sd
 
+        device, latency = args.device, args.latency
+        if latency not in ("low", "high"):
+            latency = latency / 1000
         self.notify = notify
+        self.volume = args.volume
         self.current = None   # [audio, position, key time or None]
         self.fading = None    # what was cut off, faded out over 10 ms
         self.last = None      # the most recent sound, which a latch can grab
         self.loop = None      # [audio, position] while latched
         self.loop_fading = None
+        self.loop_left = None  # [samples left, all of them] while it fades out
+        self.loop_source = None  # (audio, end), to change the length while it plays
         self.paused = None    # the rest of a line that was latched part way
         self.dropouts = 0
-        self.rate = self.voice_rate = rate
+        self.rate = rate
         extra = None
         if sys.platform == "win32":
             if device is None:
@@ -264,16 +358,19 @@ class Player:
         self.stream.start()
         self.device_name = sd.query_devices(self.stream.device)["name"]
 
-    def fit(self, audio):
-        if self.rate == self.voice_rate or not len(audio):
+    def close(self):
+        self.stream.close()
+
+    def fit(self, audio, rate):
+        if self.rate == rate or not len(audio):
             return audio
-        count = int(len(audio) * self.rate / self.voice_rate)
-        where = np.arange(count) * self.voice_rate / self.rate
+        count = int(len(audio) * self.rate / rate)
+        where = np.arange(count) * rate / self.rate
         return np.interp(where, np.arange(len(audio)), audio).astype(np.float32)
 
-    def play(self, audio, pressed):
+    def play(self, audio, rate, pressed):
         self.paused = None
-        self.last = item = [self.fit(audio), 0, pressed]
+        self.last = item = [self.fit(audio, rate), 0, pressed]
         self.fading, self.current = self.current, item
 
     def stop(self):
@@ -292,12 +389,35 @@ class Player:
         if playing:
             self.paused = playing
             self.fading, self.current = playing, None
+        self.loop_source = (source[0], source[1])
+        self.loop_left = None
         self.loop = [loop, 0]
         return True
 
+    def relatch(self, seconds):
+        """Change the length of a sound that is being held."""
+        if self.loop and not self.loop_left:
+            loop = make_loop(*self.loop_source, self.rate, seconds)
+            if loop is not None:
+                self.loop_fading, self.loop = self.loop, [loop, 0]
+
     def release(self):
-        """End the held sound and carry on with a line that was waiting."""
-        self.loop_fading, self.loop = self.loop, None
+        """End the held sound at once and carry on with a line that was waiting."""
+        held, left = self.loop, self.loop_left  # the sound thread may clear these
+        if held and left:  # part way through a fade it is already quieter
+            held = [held[0] * max(0, left[0] / left[1]), held[1]]
+        self.loop_fading = held
+        self.loop = self.loop_left = None
+        self._carry_on()
+
+    def fade(self, repeats):
+        """Let the held sound die away over some repeats, then carry on."""
+        held = self.loop
+        if held and not self.loop_left:
+            size = len(held[0]) * repeats
+            self.loop_left = [size, size]
+
+    def _carry_on(self):
         paused, self.paused = self.paused, None
         if paused and paused[1] < len(paused[0]):
             self.last = item = [paused[0], paused[1], None]
@@ -327,11 +447,20 @@ class Player:
                     self.loop_fading = None
                 elif at == 0:
                     part[:size] *= up
+                left = None if ending else self.loop_left
+                if left:
+                    part *= np.clip((left[0] - np.arange(frames)) / left[1], 0, 1)
+                    left[0] -= frames
+                    if left[0] <= 0:
+                        self.loop = self.loop_left = None
+                        self._carry_on()
+                        self.notify("done", None, "")
                 held[1] = at + frames
                 out[:, 0] += part
         now = self.current
         if now is not None:
             self._line(now, out, frames, up, when)
+        out *= self.volume
         # A line sung over a held sound can be too loud together: round it off.
         over = np.abs(out) > 0.95
         if over.any():
@@ -362,12 +491,14 @@ class Player:
 class Keyboard(threading.Thread):
     """Sends ("key", name, time) events, blocking on the console so nothing is polled."""
 
-    WINDOWS = {"H": "up", "P": "down", "G": "home"}
+    WINDOWS = {"H": "up", "P": "down", "G": "home", "K": "left", "M": "right"}
     UNIX = {"[A": "up", "[B": "down", "[H": "home", "OA": "up", "OB": "down",
-            "OH": "home", "[1~": "home"}
+            "OH": "home", "[1~": "home", "[D": "left", "[C": "right", "OD": "left",
+            "OC": "right"}
     PLAIN = {" ": "space", "\t": "tab", "\r": "enter", "\n": "enter", "\x1b": "esc",
              "\x08": "backspace", "\x7f": "backspace", "\x03": "quit",
-             "\x0c": "latch", "\x12": "release"}
+             "\x0c": "latch", "\x12": "release", "\x06": "fade",
+             "\x10": "settings"}
 
     def __init__(self, events):
         super().__init__(daemon=True)
@@ -415,20 +546,133 @@ class Keyboard(threading.Thread):
 
 # ---------------------------------------------------------------- the show
 
+def stepped(value, way, step, low, high):
+    return round(min(high, max(low, value + way * step)), 3)
+
+
+class Settings:
+    """Everything that can be changed during the show. Values live in `args`."""
+
+    def __init__(self, args, model):
+        self.args = args
+        self.at = 0
+        self.voices = self._files(HERE / "voices", "*.onnx", model)
+        files = set(self._files(HERE, "*.txt", args.file))
+        if args.file:
+            files.update(self._files(Path(args.file).resolve().parent, "*.txt", None))
+        self.files = [None] + sorted(files)
+        self.voice = Path(model).resolve()
+        self.file = Path(args.file).resolve() if args.file else None
+        import sounddevice as sd
+        self.devices = {None: "normal output of this computer"}
+        for i, dev in enumerate(sd.query_devices()):
+            if dev["max_output_channels"]:
+                api = sd.query_hostapis(dev["hostapi"])["name"]
+                self.devices[i] = f"{i}: {dev['name']} ({api})"
+        if args.device not in self.devices:
+            self.devices[args.device] = str(args.device)
+        self.latencies = ["low", 20, 40, 60, 80, 100, 150, 200, 300]
+        if args.latency not in self.latencies:
+            self.latencies.append(args.latency)
+
+    @staticmethod
+    def _files(folder, pattern, current):
+        found = {p.resolve() for p in folder.glob(pattern)}
+        if current:
+            found.add(Path(current).resolve())
+        return sorted(found)
+
+    def rows(self, top=None):
+        a = self.args
+        speed = f"{a.speed:g} x"
+        if top and a.speed > top:
+            speed += f"  (this voice's limit is about {top:.1f})"
+        delay = a.latency if isinstance(a.latency, str) else f"{a.latency:g} ms"
+        return [("hold", "Hold vowels", f"{a.hold:g} x"),
+                ("speed", "Speed", speed),
+                ("scream", "Scream strength", f"{a.scream:g}"),
+                ("scream_all", "Scream every line", "yes" if a.scream_all else "no"),
+                ("latch", "Latch length", f"{a.latch:g} ms"),
+                ("fade", "Fade length", f"{a.fade} repeats"),
+                ("volume", "Volume", f"{a.volume * 100:.0f} %"),
+                ("voice", "Voice", self.voice.stem),
+                ("file", "Lyrics file", self.file.name if self.file else "none"),
+                ("device", "Sound output", self.devices[a.device]),
+                ("latency", "Sound buffer", delay)]
+
+    def change(self, way):
+        """Move the chosen setting one step. Returns its name, or None if it cannot move."""
+        a, name = self.args, self.rows()[self.at][0]
+        before = (vars(a).copy(), self.voice, self.file)
+        if name == "hold":
+            a.hold = stepped(a.hold, way, 0.5, 1, 20)
+        elif name == "speed":
+            size = a.speed - 0.01 * (way < 0)
+            a.speed = stepped(a.speed, way, 0.05 if size < 0.5 else 0.1 if size < 2 else 0.5,
+                              0.1, 4)
+        elif name == "scream":
+            a.scream = stepped(a.scream, way, 0.1, 0, 1)
+        elif name == "scream_all":
+            a.scream_all = not a.scream_all
+        elif name == "latch":
+            size = a.latch - (way < 0)
+            a.latch = stepped(a.latch, way, 10 if size < 100 else 25 if size < 1000 else 250,
+                              30, 5000)
+        elif name == "fade":
+            a.fade = stepped(a.fade, way, 1, 1, 50)
+        elif name == "volume":
+            a.volume = stepped(a.volume, way, 0.05, 0, 1)
+        elif name == "voice":
+            self.voice = self._cycle(self.voices, self.voice, way)
+        elif name == "file":
+            self.file = self._cycle(self.files, self.file, way)
+        elif name == "device":
+            a.device = self._cycle(list(self.devices), a.device, way)
+        elif name == "latency":
+            a.latency = self._cycle(self.latencies, a.latency, way)
+        return name if before != (vars(a), self.voice, self.file) else None
+
+    @staticmethod
+    def _cycle(choices, current, way):
+        if not choices:
+            return current
+        if current not in choices:
+            return choices[0]
+        return choices[(choices.index(current) + way) % len(choices)]
+
+    def command(self):
+        """The options that start the app with these settings."""
+        a = self.args
+        words = [f'"{self.file}"'] if self.file else []
+        words += [f'--voice "{self.voice}"', f"--hold {a.hold:g}", f"--speed {a.speed:g}",
+                  f"--scream {a.scream:g}", f"--latch {a.latch:g}", f"--fade {a.fade}",
+                  f"--volume {a.volume:g}"]
+        if a.scream_all:
+            words.append("--scream-all")
+        if a.device is not None:
+            words.append(f'--device "{a.device}"')
+        if a.latency != "low":
+            words.append(f"--latency {str(a.latency).replace('.0', '')}")
+        return " ".join(words)
+
+
 class Show:
-    def __init__(self, lines, singer, args):
+    def __init__(self, lines, singer, args, model):
         self.lines = lines          # [(line number in file, text, starts a verse)]
+        self.args = args
         self.events = queue.Queue()
-        self.renderer = Renderer(singer, lines, self._notify)
-        self.player = Player(singer.rate, args.device, args.latency, self._notify)
-        self.latch_seconds = args.latch / 1000
-        self.typing = not lines
+        self.settings = Settings(args, model)
+        self.adjusting = False
+        self.renderer = Renderer(singer, lines, args, self._notify)
+        self.player = Player(singer.rate, args, self._notify)
+        self.loaded = self.settings.voice
+        self.typing = True
         self.draft = ""
         self.next = 0
         self.now = ""
         self.message = ""
         self.delay = None
-        self.waiting = None         # (key, time pressed) not prepared in time
+        self.waiting = None         # (key, time pressed, line index) not prepared in time
         self.typed_count = 0
         self.last_space = self.last_quit = -10.0
 
@@ -457,6 +701,8 @@ class Show:
                         self.message = extra
                     if self.waiting and self.waiting[0] == value:
                         self.start(value, self.waiting[1])
+                elif kind == "voice":
+                    self.voice_loaded(value, extra)
                 elif kind == "sound":
                     self.delay = value
                 if self.events.empty():
@@ -466,43 +712,129 @@ class Show:
             sys.stdout.flush()
             keyboard.restore()
 
-    def start(self, key, pressed):
-        audio = self.renderer.ready.get(key)
-        if audio is None:
-            self.waiting = (key, pressed)
+    def start(self, key, pressed, index=None):
+        entry = self.renderer.ready.get(key)
+        if entry is None:
+            self.waiting = (key, pressed, index)
             self.message = "Preparing that line, it will play as soon as it is ready"
             return
         self.waiting = None
         self.message = ""
         if isinstance(key, tuple):
             del self.renderer.ready[key]
-        if len(audio):
-            self.player.play(audio, pressed)
+        elif entry.version != self.renderer.version:
+            self.message = "That line still had the old settings; the new ones are on their way"
+        if len(entry.audio):
+            self.player.play(entry.audio, entry.rate, pressed)
         else:
             self.player.stop()
             self.message = "Nothing to speak in that line"
 
+    def speak_text(self, text, pressed):
+        self.typed_count += 1
+        self.now = text
+        job = ("typed", self.typed_count)
+        self.renderer.say(job, text)
+        self.start(job, pressed)
+
+    def settings_key(self, key, pressed):
+        settings = self.settings
+        if key in ("up", "down"):
+            count = len(settings.rows())
+            settings.at = (settings.at + (1 if key == "down" else -1)) % count
+        elif key in ("left", "right"):
+            old_device, old_latency = self.args.device, self.args.latency
+            name = settings.change(1 if key == "right" else -1)
+            self.message = ""
+            if name in ("hold", "speed", "scream", "scream_all"):
+                self.renderer.settings_changed()
+            elif name == "latch":
+                self.player.relatch(self.args.latch / 1000)
+            elif name == "volume":
+                self.player.volume = self.args.volume
+            elif name == "voice":
+                self.message = "Loading that voice. The old one works until it is ready"
+                self.renderer.use_voice(settings.voice)
+            elif name == "file":
+                self.open_file()
+            elif name in ("device", "latency"):
+                self.reopen_sound(self.player.rate, old_device, old_latency)
+        elif key == "enter":
+            if self.now:
+                self.speak_text(self.now, pressed)
+        elif key == "space" and self.lines:
+            self.file_key(key, pressed)
+
+    def open_file(self):
+        lines = []
+        if self.settings.file:
+            try:
+                lines = read_lyrics(self.settings.file)
+                if not lines:
+                    self.message = "That file has no lyrics in it"
+            except OSError as exc:
+                self.message = f"Cannot read that file: {exc}"
+        self.lines, self.next = lines, 0
+        if self.waiting and self.waiting[2] is not None:
+            self.waiting = None
+        if not lines:
+            self.typing = True
+        self.renderer.use_lines(lines)
+
+    def voice_loaded(self, model, error):
+        if error:
+            self.settings.voice = self.loaded
+            self.message = error
+            return
+        self.loaded = model
+        self.message = ""
+        rate = self.renderer.singer.rate
+        if rate != self.player.rate:
+            self.reopen_sound(rate, self.args.device, self.args.latency)
+
+    def reopen_sound(self, rate, old_device, old_latency):
+        old_rate = self.player.rate
+        self.player.close()
+        try:
+            self.player = Player(rate, self.args, self._notify)
+        except Exception as exc:
+            self.args.device, self.args.latency = old_device, old_latency
+            self.player = Player(old_rate, self.args, self._notify)
+            self.message = f"That sound output does not work: {exc}"
+
     def on_key(self, key, pressed):
+        letters = self.adjusting or not self.typing  # L, R and F are keys, not text
         if key == "quit":
             if pressed - self.last_quit < 2:
                 return "quit"
             self.last_quit = pressed
             self.message = "Press Ctrl+C again to quit"
+        elif key == "settings":
+            self.adjusting = not self.adjusting
+            self.message = ""
         elif key == "tab":
-            if self.lines:
+            if self.adjusting:
+                self.adjusting = False
+            elif self.lines:
                 self.typing = not self.typing
-        elif key == "latch" or (key in "lL" and not self.typing):
-            if self.player.latch(self.latch_seconds):
+            else:
+                self.message = "No lyrics file yet. Choose one in the settings, Ctrl+P"
+        elif key == "latch" or (key in "lL" and letters):
+            if self.player.latch(self.args.latch / 1000):
                 self.message = ""
             else:
                 self.message = "Nothing has played yet, so there is nothing to latch"
-        elif key == "release" or (key in "rR" and not self.typing):
+        elif key == "release" or (key in "rR" and letters):
             self.player.release()
+        elif key == "fade" or (key in "fF" and letters):
+            self.player.fade(self.args.fade)
         elif key == "esc":
             self.waiting = None
             self.player.stop()
             self.player.release()
             self.message = "Stopped"
+        elif self.adjusting:
+            self.settings_key(key, pressed)
         elif self.typing:
             self.type_key(key, pressed)
         else:
@@ -512,11 +844,7 @@ class Show:
         if key == "enter":
             text, self.draft = self.draft.strip(), ""
             if text:
-                self.typed_count += 1
-                self.now = text
-                job = ("typed", self.typed_count)
-                self.renderer.say(job, text)
-                self.start(job, pressed)
+                self.speak_text(text, pressed)
         elif key == "backspace":
             self.draft = self.draft[:-1]
         elif key == "space":
@@ -536,7 +864,7 @@ class Show:
             index = self.next
             self.next += 1
             self.now = self.lines[index][1]
-            self.start(index, pressed)
+            self.start(self.now, pressed, index)
         elif key == "up":
             self.next = max(0, self.next - 1)
         elif key == "down":
@@ -546,8 +874,8 @@ class Show:
         else:
             return
         # A line you are already waiting for comes before the ones after it.
-        behind = self.waiting and not isinstance(self.waiting[0], tuple)
-        self.renderer.aim(self.waiting[0] if behind else self.next)
+        behind = self.waiting and self.waiting[2] is not None
+        self.renderer.aim(self.waiting[2] if behind else self.next)
 
     def draw(self):
         width, height = shutil.get_terminal_size()
@@ -559,19 +887,37 @@ class Show:
             for i, part in enumerate(wrapped[:most]):
                 rows.append((f"{label if i == 0 else '':<8}{part}", style))
 
-        if self.typing:
+        if self.adjusting:
+            rows.append((" SETTINGS   Up/Down = choose   Left/Right = change   Ctrl+P = close",
+                         "30;46"))
+            rows.append((" Enter = hear the last text again   Space = next line"
+                         "   L/R/F = latch/release/fade", "2"))
+        elif self.typing:
             rows.append((" TYPE MODE   Enter = speak   Esc = stop"
-                         + ("   Tab = back to the file" if self.lines else ""), "30;43"))
+                         + ("   Tab = lyrics file" if self.lines else ""), "30;43"))
+            rows.append((" Ctrl+L = latch   Ctrl+R = release   Ctrl+F = fade   Ctrl+P = settings", "2"))
         else:
-            rows.append((" FILE MODE   Space = next line   Esc = stop   Tab = type"
-                         "   L = latch   Arrows = move", "30;42"))
+            rows.append((" FILE MODE   Space = next line   Esc = stop   Tab = type", "30;42"))
+            rows.append((" L = latch   R = release   F = fade   Ctrl+P = settings"
+                         "   Up/Down/Home",
+                         "2"))
         if self.player.loop:
-            rows.append((" LATCHED     " + ("Ctrl+R" if self.typing else "R") + " = release",
-                         "37;41"))
+            ctrl = "Ctrl+" if self.typing and not self.adjusting else ""
+            rows.append((" FADING OUT" if self.player.loop_left else
+                         f" LATCHED    {ctrl}R = release   {ctrl}F = fade out", "37;41"))
         rows.append(("", ""))
         add("NOW" if self.player.busy or self.waiting else "LAST", self.now, "1;36")
         rows.append(("", ""))
-        if self.next < len(self.lines):
+        if self.adjusting:
+            top = self.renderer.singer.top
+            for i, (_, label, value) in enumerate(self.settings.rows(top)):
+                chosen = i == self.settings.at
+                rows.append((f"  {'>' if chosen else ' '} {label:<19}{value}",
+                             "1;33" if chosen else "0"))
+            rows.append(("", ""))
+        if self.adjusting and self.next < len(self.lines):
+            add("NEXT", self.lines[self.next][1], "2", 1)
+        elif self.next < len(self.lines):
             number, text, verse = self.lines[self.next]
             add("NEXT", text, "1;33")
             add("", f"line {number}" + (", new verse" if verse else ""), "2")
@@ -582,13 +928,12 @@ class Show:
         elif self.lines:
             add("NEXT", "-- end of file --", "1;33")
         rows.append(("", ""))
-        if self.typing:
+        if self.typing and not self.adjusting:
             add("TYPE>", self.draft[-(width - 8) * 2:] + "_", "1")
             rows.append(("", ""))
         if self.message:
             add("", self.message, "1;31")
-        ready = sum(1 for i in range(len(self.lines)) if i in self.renderer.ready)
-        info = f"prepared {ready}/{len(self.lines)}"
+        info = f"prepared {self.renderer.prepared()}/{len(self.lines)}"
         if self.delay is not None:
             info += f"   last delay {self.delay:.0f} ms"
         if self.player.dropouts:
@@ -638,7 +983,7 @@ def find_voice(choice):
     return path
 
 
-def save_wavs(folder, lines, singer):
+def save_wavs(folder, lines, singer, args):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     for i, (_, text, _) in enumerate(lines, 1):
@@ -647,7 +992,8 @@ def save_wavs(folder, lines, singer):
             out.setnchannels(1)
             out.setsampwidth(2)
             out.setframerate(singer.rate)
-            out.writeframes((singer.render(text) * 32767).astype("<i2").tobytes())
+            audio = singer.shape(text, singer.speak(text, args.speed), args) * args.volume
+            out.writeframes((audio * 32767).astype("<i2").tobytes())
         print(path, text)
 
 
@@ -657,13 +1003,15 @@ def main():
     parser.add_argument("--voice", help="voice name in the voices folder, or path to a .onnx")
     parser.add_argument("--hold", type=float, default=3.0,
                         help="how many times longer to hold vowels (default 3, 1 = off)")
-    parser.add_argument("--slow", type=float, default=1.0,
-                        help="slow down all of the speech, consonants too (default 1)")
+    parser.add_argument("--speed", type=float, default=1.0,
+                        help="0.1 is a tenth as fast; above 1 Piper has a limit (0.1 to 4)")
     parser.add_argument("--scream", type=float, default=0.6, metavar="AMOUNT",
                         help="strength for lines that start with ! (0 to 1, default 0.6)")
     parser.add_argument("--scream-all", action="store_true", help="scream every line")
     parser.add_argument("--latch", type=float, default=250, metavar="MS",
                         help="length of the sound that L holds, in ms (default 250)")
+    parser.add_argument("--fade", type=int, default=5, metavar="REPEATS",
+                        help="how many repeats F takes to fade a held sound (default 5)")
     parser.add_argument("--volume", type=float, default=0.9, help="0 to 1 (default 0.9)")
     parser.add_argument("--device", help="sound output: number or part of its name")
     parser.add_argument("--latency", default="low",
@@ -679,19 +1027,23 @@ def main():
             if dev["max_output_channels"]:
                 print(f"{i:3}  {dev['name']}  ({sd.query_hostapis(dev['hostapi'])['name']})")
         return
-    if not 1 <= args.hold <= 20 or not 0.2 <= args.slow <= 5 or not 0 <= args.volume <= 1:
-        parser.error("use --hold 1 to 20, --slow 0.2 to 5, --volume 0 to 1")
+    if not 1 <= args.hold <= 20 or not 0.1 <= args.speed <= 4 or not 0 <= args.volume <= 1:
+        parser.error("use --hold 1 to 20, --speed 0.1 to 4, --volume 0 to 1")
     if not 30 <= args.latch <= 5000:
         parser.error("use --latch 30 to 5000")
+    if not 1 <= args.fade <= 50:
+        parser.error("use --fade 1 to 50")
     if not 0 <= args.scream <= 1:
         parser.error("use --scream 0 to 1")
     if args.device and args.device.isdigit():
         args.device = int(args.device)
     if args.latency not in ("low", "high"):
         try:
-            args.latency = float(args.latency) / 1000
+            args.latency = float(args.latency)
+            if not 1 <= args.latency <= 1000:
+                raise ValueError
         except ValueError:
-            parser.error("--latency is a number of milliseconds")
+            parser.error("--latency is a number of milliseconds, 1 to 1000")
 
     try:
         lines = read_lyrics(args.file) if args.file else []
@@ -704,16 +1056,19 @@ def main():
     model = find_voice(args.voice)
     logging.disable(logging.CRITICAL)  # library warnings would garble the screen
     print("Loading the voice...", flush=True)
-    singer = Singer(model, args.hold, args.slow, args.volume, args.scream, args.scream_all)
+    singer = Singer(model)
     if args.save:
-        save_wavs(args.save, lines, singer)
+        save_wavs(args.save, lines, singer, args)
         return
     if not sys.stdin.isatty():
         sys.exit("Run this in a terminal window.")
     if os.name == "nt":
         os.system("")  # turns on colour codes in older Windows consoles
         sys.stdout.reconfigure(errors="replace")
-    Show(lines, singer, args).run()
+    show = Show(lines, singer, args, model)
+    show.run()
+    print("To start with these settings again, use these options after sing.py:")
+    print(show.settings.command())
 
 
 if __name__ == "__main__":
