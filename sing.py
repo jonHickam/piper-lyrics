@@ -130,6 +130,27 @@ def scream(x, sr, amount):
     return (out * gain).astype(np.float32)
 
 
+def make_loop(audio, end, rate, seconds):
+    """A loop of the sound just before `end`, or None if there is too little of it."""
+    end = min(end, len(audio))
+    join, search = rate // 100, rate // 100
+    start = max(join, end - int(rate * seconds))
+    if end - start < 2 * join:
+        return None
+    # Shift the start by up to 10 ms so the wave lines up where the loop repeats.
+    tail = audio[end - join: end]
+    first = max(join, start - search)
+    last = max(first, min(start + search, end - 2 * join))
+    area = audio[first - join: last]
+    energy = np.concatenate([[0.0], np.cumsum(area * area)])
+    score = np.correlate(area, tail, "valid") / np.sqrt(energy[join:] - energy[:-join] + 1e-6)
+    start = first + int(np.argmax(score))
+    loop = audio[start: end].copy()
+    ramp = np.linspace(0, 1, join, dtype=np.float32)
+    loop[-join:] = tail * (1 - ramp) + audio[start - join: start] * ramp
+    return loop
+
+
 # ---------------------------------------------------------------- voice
 
 class Singer:
@@ -215,8 +236,12 @@ class Player:
         import sounddevice as sd
 
         self.notify = notify
-        self.current = None   # [audio, position, key time]
+        self.current = None   # [audio, position, key time or None]
         self.fading = None    # what was cut off, faded out over 10 ms
+        self.last = None      # the most recent sound, which a latch can grab
+        self.loop = None      # [audio, position] while latched
+        self.loop_fading = None
+        self.paused = None    # the rest of a line that was latched part way
         self.dropouts = 0
         self.rate = self.voice_rate = rate
         extra = None
@@ -247,10 +272,36 @@ class Player:
         return np.interp(where, np.arange(len(audio)), audio).astype(np.float32)
 
     def play(self, audio, pressed):
-        self.fading, self.current = self.current, [self.fit(audio), 0, pressed]
+        self.paused = None
+        self.last = item = [self.fit(audio), 0, pressed]
+        self.fading, self.current = self.current, item
 
     def stop(self):
+        self.paused = None
         self.fading, self.current = self.current, None
+
+    def latch(self, seconds):
+        """Hold the sound that just played. A line in progress waits meanwhile."""
+        if self.loop:
+            return True
+        playing = self.current
+        source = playing or self.last
+        loop = make_loop(source[0], source[1], self.rate, seconds) if source else None
+        if loop is None:
+            return False
+        if playing:
+            self.paused = playing
+            self.fading, self.current = playing, None
+        self.loop = [loop, 0]
+        return True
+
+    def release(self):
+        """End the held sound and carry on with a line that was waiting."""
+        self.loop_fading, self.loop = self.loop, None
+        paused, self.paused = self.paused, None
+        if paused and paused[1] < len(paused[0]):
+            self.last = item = [paused[0], paused[1], None]
+            self.current = item
 
     @property
     def busy(self):
@@ -260,19 +311,43 @@ class Player:
         if status.output_underflow:
             self.dropouts += 1
         out.fill(0)
+        size = min(frames, self.rate // 100)
+        up = np.linspace(0, 1, size, dtype=np.float32)
         fading, self.fading = self.fading, None
         if fading:
-            size = min(frames, self.rate // 100)
             tail = fading[0][fading[1]: fading[1] + size]
-            out[:len(tail), 0] = tail * np.linspace(1, 0, size)[:len(tail)]
+            out[:len(tail), 0] = tail * up[::-1][:len(tail)]
+        for held, ending in ((self.loop, False), (self.loop_fading, True)):
+            if held:
+                loop, at = held
+                part = np.take(loop, np.arange(at, at + frames), mode="wrap")
+                if ending:
+                    part[:size] *= up[::-1]
+                    part[size:] = 0
+                    self.loop_fading = None
+                elif at == 0:
+                    part[:size] *= up
+                held[1] = at + frames
+                out[:, 0] += part
         now = self.current
-        if now is None:
-            return
+        if now is not None:
+            self._line(now, out, frames, up, when)
+        # A line sung over a held sound can be too loud together: round it off.
+        over = np.abs(out) > 0.95
+        if over.any():
+            out[over] = np.sign(out[over]) * (
+                0.95 + 0.05 * np.tanh((np.abs(out[over]) - 0.95) / 0.05))
+
+    def _line(self, now, out, frames, up, when):
         audio, at, pressed = now
         part = audio[at: at + frames]
+        if pressed is None:  # carrying on after a latch
+            part = part.copy()
+            part[:len(up)] *= up[:len(part)]
+            now[2] = 0
         out[:len(part), 0] += part
         now[1] = at + frames
-        if at == 0:
+        if at == 0 and pressed:
             ahead = when.outputBufferDacTime - when.currentTime
             if not 0 < ahead < 2:
                 ahead = self.stream.latency
@@ -291,7 +366,8 @@ class Keyboard(threading.Thread):
     UNIX = {"[A": "up", "[B": "down", "[H": "home", "OA": "up", "OB": "down",
             "OH": "home", "[1~": "home"}
     PLAIN = {" ": "space", "\t": "tab", "\r": "enter", "\n": "enter", "\x1b": "esc",
-             "\x08": "backspace", "\x7f": "backspace", "\x03": "quit"}
+             "\x08": "backspace", "\x7f": "backspace", "\x03": "quit",
+             "\x0c": "latch", "\x12": "release"}
 
     def __init__(self, events):
         super().__init__(daemon=True)
@@ -345,6 +421,7 @@ class Show:
         self.events = queue.Queue()
         self.renderer = Renderer(singer, lines, self._notify)
         self.player = Player(singer.rate, args.device, args.latency, self._notify)
+        self.latch_seconds = args.latch / 1000
         self.typing = not lines
         self.draft = ""
         self.next = 0
@@ -414,9 +491,17 @@ class Show:
         elif key == "tab":
             if self.lines:
                 self.typing = not self.typing
+        elif key == "latch" or (key in "lL" and not self.typing):
+            if self.player.latch(self.latch_seconds):
+                self.message = ""
+            else:
+                self.message = "Nothing has played yet, so there is nothing to latch"
+        elif key == "release" or (key in "rR" and not self.typing):
+            self.player.release()
         elif key == "esc":
             self.waiting = None
             self.player.stop()
+            self.player.release()
             self.message = "Stopped"
         elif self.typing:
             self.type_key(key, pressed)
@@ -479,7 +564,10 @@ class Show:
                          + ("   Tab = back to the file" if self.lines else ""), "30;43"))
         else:
             rows.append((" FILE MODE   Space = next line   Esc = stop   Tab = type"
-                         "   Up/Down/Home = move", "30;42"))
+                         "   L = latch   Arrows = move", "30;42"))
+        if self.player.loop:
+            rows.append((" LATCHED     " + ("Ctrl+R" if self.typing else "R") + " = release",
+                         "37;41"))
         rows.append(("", ""))
         add("NOW" if self.player.busy or self.waiting else "LAST", self.now, "1;36")
         rows.append(("", ""))
@@ -574,6 +662,8 @@ def main():
     parser.add_argument("--scream", type=float, default=0.6, metavar="AMOUNT",
                         help="strength for lines that start with ! (0 to 1, default 0.6)")
     parser.add_argument("--scream-all", action="store_true", help="scream every line")
+    parser.add_argument("--latch", type=float, default=250, metavar="MS",
+                        help="length of the sound that L holds, in ms (default 250)")
     parser.add_argument("--volume", type=float, default=0.9, help="0 to 1 (default 0.9)")
     parser.add_argument("--device", help="sound output: number or part of its name")
     parser.add_argument("--latency", default="low",
@@ -591,6 +681,8 @@ def main():
         return
     if not 1 <= args.hold <= 20 or not 0.2 <= args.slow <= 5 or not 0 <= args.volume <= 1:
         parser.error("use --hold 1 to 20, --slow 0.2 to 5, --volume 0 to 1")
+    if not 30 <= args.latch <= 5000:
+        parser.error("use --latch 30 to 5000")
     if not 0 <= args.scream <= 1:
         parser.error("use --scream 0 to 1")
     if args.device and args.device.isdigit():

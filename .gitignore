@@ -5,3 +5,4 @@ voices/*.onnx.json
 recording/*.wav
 recording/my_lyrics.txt
 recording/clips/
+recording/*.mp3

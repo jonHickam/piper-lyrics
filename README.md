@@ -11,7 +11,9 @@ It starts in **file mode**. The coloured bar at the top always shows which mode 
 | Space | speak the next line | types a space |
 | Tab | go to type mode | go back to the file, keeping your place and what you typed |
 | Enter | nothing | speak what you typed |
-| Esc | stop the sound | stop the sound |
+| L (Ctrl+L in type mode) | latch: keep the sound that just played going | types an L; use Ctrl+L |
+| R (Ctrl+R in type mode) | release the latched sound | types an R; use Ctrl+R |
+| Esc | stop all sound, latched too | stop all sound, latched too |
 | Up / Down | move back or forward one line, silently | nothing |
 | Home | go to the top, silently | nothing |
 | Ctrl+C twice | quit | quit |
@@ -34,6 +36,17 @@ Start a line with `!` to scream it, in the file or in type mode. The `!` is not 
     !Turn me up and turn me round
 
 This is an effect on the normal voice (growl, overdrive and hiss), not a recorded scream. More strength sounds rougher but gives the pitch corrector less to follow. If the corrector jumps around, try `--scream 0.3`.
+
+## Latching a sound
+
+Press L and the last 250 ms you heard repeats until you press R. The screen shows a red LATCHED bar.
+
+- **During a line:** the line waits while the sound is held. R carries on from where it stopped.
+- **After a line:** L holds the end of it. R gives silence.
+- **Space while latched** sings the next line over the held sound, and drops the rest of a waiting line. A pitch corrector that follows one voice may get confused by two at once, so release first if you use one.
+- L does nothing while a sound is already latched, so holding the key down is safe.
+
+Change the length with `--latch 400` (in ms, 30 to 5000). For a smooth held note, press L during a vowel. Short lengths sound like a buzz, long ones like a repeating stutter.
 
 ## Set up the laptop
 
@@ -72,6 +85,7 @@ With no file, it starts in type mode. With several voices in the folder, add `--
 | `--slow 1.3` | slow everything down, consonants included |
 | `--scream 0.8` | strength of lines that start with `!`, from 0 to 1. Default 0.6 |
 | `--scream-all` | scream every line |
+| `--latch 400` | length of the latched sound in ms. Default 250 |
 | `--list-devices` | list the sound outputs |
 | `--device 8` | use that output, by number or part of its name |
 | `--latency 60` | bigger sound buffer, in ms. Try it if the sound crackles or the screen reports dropouts |
