@@ -734,6 +734,9 @@ class Show:
         self.pausing = False        # and will pause at the next sentence
         self.sound = None           # the player's record of the line being read
         self.draft = ""
+        self.history = []           # phrases typed so far, oldest first
+        self.recalled = 0           # place in the history; its end means the new phrase
+        self.unsent = ""            # what was being typed before going back
         self.next = 0
         self.now = ""
         self.message = ""
@@ -975,13 +978,28 @@ class Show:
         if key == "enter":
             text, self.draft = self.draft.strip(), ""
             if text:
+                if self.history[-1:] != [text]:
+                    self.history.append(text)
                 self.speak_text(text, pressed)
+            self.recalled, self.unsent = len(self.history), ""
+        elif key in ("up", "down"):
+            self.recall(-1 if key == "up" else 1)
         elif key == "backspace":
             self.draft = self.draft[:-1]
         elif key == "space":
             self.draft += " "
         elif len(key) == 1:
             self.draft += key
+
+    def recall(self, way):
+        """Step through the phrases already spoken, like the history in a shell."""
+        place = self.recalled + way
+        if not 0 <= place <= len(self.history):
+            return
+        if self.recalled == len(self.history):
+            self.unsent = self.draft
+        self.recalled = place
+        self.draft = self.history[place] if place < len(self.history) else self.unsent
 
     def file_key(self, key, pressed):
         if key == "space":
@@ -1036,7 +1054,8 @@ class Show:
                          + "   L/R/F = latch/release/fade", "2"))
         elif self.typing:
             rows.append((" TYPE MODE   Enter = speak   Esc = stop"
-                         + ("   Tab = line mode" if self.lines else ""), "30;43"))
+                         + ("   Tab = line mode" if self.lines else "")
+                         + ("   Up/Down = recall" if self.history else ""), "30;43"))
             rows.append((" Ctrl+L = latch   Ctrl+R = release   Ctrl+F = fade"
                          "   Ctrl+P = settings", "2"))
         else:

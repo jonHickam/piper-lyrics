@@ -24,11 +24,13 @@ Line mode and read mode need a lyrics file, and share the same place in it.
 | Ctrl+F | fade the latched sound out | same, or just F | same, or just F |
 | Ctrl+P | open or close the settings | same | same |
 | Esc | stop all sound, latched too | same | same |
-| Up / Down | nothing | move one line, silently | same |
+| Up / Down | bring back phrases you typed earlier | move one line, silently | same |
 | Home | nothing | go to the top, silently | same |
 | Ctrl+C twice | quit | quit | quit |
 
-To repeat a line, press Up, then Space.
+To repeat a line, press Up, then Space. To repeat a typed phrase, press Up, then Enter.
+
+In type mode, Up goes back through the phrases you have sent, and Down comes forward again to what you were typing. You can add to a phrase or shorten it before pressing Enter. The list lasts until you quit.
 
 In read mode:
 
