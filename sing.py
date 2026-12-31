@@ -553,6 +553,11 @@ def stepped(value, way, step, low, high):
 class Settings:
     """Everything that can be changed during the show. Values live in `args`."""
 
+    # Letters that jump to a setting. L, R and F are taken: latch, release and fade.
+    KEYS = {"hold": "H", "speed": "S", "scream": "C", "scream_all": "E", "latch": "T",
+            "fade": "D", "volume": "V", "voice": "O", "file": "Y", "device": "U",
+            "latency": "B"}
+
     def __init__(self, args, model):
         self.args = args
         self.at = 0
@@ -599,6 +604,11 @@ class Settings:
                 ("file", "Lyrics file", self.file.name if self.file else "none"),
                 ("device", "Sound output", self.devices[a.device]),
                 ("latency", "Sound buffer", delay)]
+
+    def jump(self, letter):
+        for i, (name, _, _) in enumerate(self.rows()):
+            if self.KEYS[name] == letter.upper():
+                self.at = i
 
     def change(self, way):
         """Move the chosen setting one step. Returns its name, or None if it cannot move."""
@@ -764,6 +774,8 @@ class Show:
                 self.speak_text(self.now, pressed)
         elif key == "space" and self.lines:
             self.file_key(key, pressed)
+        elif len(key) == 1:
+            settings.jump(key)
 
     def open_file(self):
         lines = []
@@ -888,7 +900,7 @@ class Show:
                 rows.append((f"{label if i == 0 else '':<8}{part}", style))
 
         if self.adjusting:
-            rows.append((" SETTINGS   Up/Down = choose   Left/Right = change   Ctrl+P = close",
+            rows.append((" SETTINGS   Letter or Up/Down = choose   Left/Right = change   Ctrl+P = close",
                          "30;46"))
             rows.append((" Enter = hear the last text again   Space = next line"
                          "   L/R/F = latch/release/fade", "2"))
@@ -910,9 +922,10 @@ class Show:
         rows.append(("", ""))
         if self.adjusting:
             top = self.renderer.singer.top
-            for i, (_, label, value) in enumerate(self.settings.rows(top)):
+            for i, (name, label, value) in enumerate(self.settings.rows(top)):
                 chosen = i == self.settings.at
-                rows.append((f"  {'>' if chosen else ' '} {label:<19}{value}",
+                rows.append((f"  {'>' if chosen else ' '} {Settings.KEYS[name]}  "
+                             f"{label:<19}{value}",
                              "1;33" if chosen else "0"))
             rows.append(("", ""))
         if self.adjusting and self.next < len(self.lines):

@@ -24,21 +24,21 @@ Switching modes keeps your place in the file and anything you have typed. To rep
 
 ## Changing settings during the show
 
-Press Ctrl+P. Up and Down choose a setting, Left and Right change it, and it takes effect straight away. Ctrl+P closes the panel.
+Press Ctrl+P. Press a setting's letter to jump to it, or use Up and Down. Left and Right change it, and it takes effect straight away. Ctrl+P closes the panel.
 
-| Setting | What it does | Option at start-up |
-| --- | --- | --- |
-| Hold vowels | how many times longer vowels are held; 1 is off | `--hold 3` |
-| Speed | 1 is normal, 0.5 half as fast, 0.1 a tenth as fast | `--speed 1` |
-| Scream strength | for lines that start with `!`, 0 to 1 | `--scream 0.6` |
-| Scream every line | yes or no | `--scream-all` |
-| Latch length | length of the latched sound, 30 to 5000 ms | `--latch 250` |
-| Fade length | how many repeats a fade takes, 1 to 50 | `--fade 5` |
-| Volume | 0 to 100 % | `--volume 0.9` (0 to 1) |
-| Voice | any voice in the `voices` folder | `--voice NAME` |
-| Lyrics file | any `.txt` file in this folder, or none | the file's name |
-| Sound output | where the sound goes | `--device 8` |
-| Sound buffer | raise it if the sound crackles or the screen reports dropouts | `--latency 60` |
+| Key | Setting | What it does | Option at start-up |
+| --- | --- | --- | --- |
+| H | Hold vowels | how many times longer vowels are held; 1 is off | `--hold 3` |
+| S | Speed | 1 is normal, 0.5 half as fast, 0.1 a tenth as fast | `--speed 1` |
+| C | Scream strength | for lines that start with `!`, 0 to 1 | `--scream 0.6` |
+| E | Scream every line | yes or no | `--scream-all` |
+| T | Latch length | length of the latched sound, 30 to 5000 ms | `--latch 250` |
+| D | Fade length | how many repeats a fade takes, 1 to 50 | `--fade 5` |
+| V | Volume | 0 to 100 % | `--volume 0.9` (0 to 1) |
+| O | Voice | any voice in the `voices` folder | `--voice NAME` |
+| Y | Lyrics file | any `.txt` file in this folder, or none | the file's name |
+| U | Sound output | where the sound goes | `--device 8` |
+| B | Sound buffer | raise it if the sound crackles or the screen reports dropouts | `--latency 60` |
 
 - In the panel, Enter speaks the last text again so you can hear the change. Space, L, R and F also work.
 - After a change, lines are prepared again in the background. Until a line is ready, Space plays it with the old settings instead of making you wait.
